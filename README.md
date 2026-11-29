@@ -1,10 +1,19 @@
-# Serial D3Q19 LBM: 3D flow around a generic ogive body
+# D3Q19 LBM: 3D flow around a generic ogive body (serial and Kokkos/OpenMP)
 
-This is a **working single-threaded C++17 3D CFD simulator**, not a 3D mesh generator. The solid body is computed **inside the fluid solver** as a voxelized bounce-back obstacle. There is no STL input or external surface-meshing step.
+This is a **working C++17 3D CFD simulator**, available as a single-threaded build and as a Kokkos/OpenMP build of the same algorithm. It is not a 3D mesh generator. The solid body is computed **inside the fluid solver** as a voxelized bounce-back obstacle. There is no STL input or external surface-meshing step.
 
 The central body is a **generic streamlined axisymmetric test body** with tangent-ogive nose, cylindrical section, and linear boattail ending in a flat rear cap.
 
 ## Build
+
+Two independent CMake projects build the same solver:
+
+| Build | CMake project | Source | Executable |
+|---|---|---|---|
+| Serial | `CMakeLists.txt` (repository root) | `src/lbm_3d.cpp` | `lbm_3d` |
+| Kokkos / OpenMP | `openmp/CMakeLists.txt` | `src/lbm_3d_kokkos.cpp` | `lbm_3d_openmp` |
+
+### Serial
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -13,7 +22,28 @@ ctest --test-dir build --output-on-failure
 ./build/lbm_3d --steps 500 --every 250 --out output_3d
 ```
 
-The solver requires only a C++17 toolchain and CMake. Serial execution only: no CUDA, MPI, OpenMP, GPU, or Kokkos. The optional reader regression test requires Python 3 with the VTK Python modules. CMake enables it when those modules are importable by the Python interpreter it finds; set `-DPython3_EXECUTABLE=/path/to/python` when configuring to select an interpreter. CMake reports when the reader test is disabled. Run `ctest --test-dir build -R vti_reader --output-on-failure` to run it separately.
+Requires only a C++17 toolchain and CMake.
+
+### Kokkos / OpenMP
+
+```sh
+cmake -S openmp -B build-openmp -DCMAKE_BUILD_TYPE=Release
+cmake --build build-openmp
+ctest --test-dir build-openmp --output-on-failure
+OMP_PROC_BIND=spread OMP_PLACES=threads \
+  ./build-openmp/lbm_3d_openmp --kokkos-num-threads=8 --steps 500 --every 250 --out output_3d
+```
+
+Requires Kokkos 4.0 or newer built with `-DKokkos_ENABLE_OPENMP=ON`. CMake finds an installed Kokkos with `find_package` (use `-DKokkos_ROOT=/path/to/install` to point at one). If none is found it downloads and builds Kokkos with OpenMP through `FetchContent`; pass `-DLBM_FETCH_KOKKOS=OFF` to turn that off, `-DLBM_KOKKOS_TAG=<tag>` to pick another release, or `-DFETCHCONTENT_SOURCE_DIR_KOKKOS=/path/to/kokkos` to use a local source tree. Only the OpenMP backend is targeted by this CMake file.
+
+### Profiling options (both builds)
+
+| CMake option | Effect |
+|---|---|
+| `-DLBM_PROFILE=ON` | Adds `-g -fno-omit-frame-pointer` so `perf`, `gprof` or VTune can attribute time to functions. |
+| `-DLBM_ALLOW_INLINE=ON` | Lets the compiler inline the small per-cell kernels. By default they are `noinline` so each appears as its own row in a profile; enable this to measure optimised timings. |
+
+The optional reader regression test requires Python 3 with the VTK Python modules and the `tests/test_vti.py` script. CMake enables it when both are present, using the interpreter it finds; set `-DPython3_EXECUTABLE=/path/to/python` when configuring to select one. CMake reports when the reader test is disabled. Run `ctest --test-dir build -R vti_reader --output-on-failure` to run it separately.
 
 ## Model and flow axes
 
@@ -53,9 +83,55 @@ For better boundary resolution, increase all three lattice extents while preserv
 | `--u` | 0.045 | Uniform +Z inlet velocity in lattice units |
 | `--re` | 35 | Nominal Reynolds number based on maximum diameter |
 | `--smagorinsky` | 0 | Experimental, unvalidated sub-grid coefficient |
+| `--force-every` | 10 | Interval (steps) between rows of `forces.csv` |
+| `--canopy` | 0 | `1` adds a hemispherical shell behind the body |
+| `--canopy-gap` | 4.0 | Body-to-canopy distance in body radii |
+| `--canopy-radius` | 1.6 | Canopy radius in body radii |
 | `--out` | output_3d | VTK volume output directory |
+| `--kokkos-num-threads=N` | all cores | OpenMP build only: thread count (or set `OMP_NUM_THREADS`) |
 
 The model uses D3Q19 BGK collision and pull streaming, no-slip halfway bounce-back at solid links, first-order non-equilibrium extrapolation for Z inlet/outlet, and periodic transverse X/Y boundaries. Viscosity in lattice units is `nu = U*D/Re` and `tau = 0.5+3*nu`.
+
+## Kokkos / OpenMP version
+
+`src/lbm_3d_kokkos.cpp` implements the same model as `src/lbm_3d.cpp` with the same command line and output files. It differs in how the work is scheduled, because a parallel LBM is limited by memory traffic long before it is limited by arithmetic.
+
+- **Fused stream-collide.** Each cell pulls its populations, applies bounce-back, collides and writes the result once, instead of separate collide, stream and write-back sweeps over the whole population array. Stored populations are post-collision; density and velocity (conserved by BGK) are unchanged.
+- **Plane-wise storage.** Populations are held as one `Kokkos::View` per z-plane. New planes are built in scratch planes and installed by swapping View handles, so there is no copy pass and the footprint is one population array plus four planes. Each plane is first-touched by a parallel kernel for sensible NUMA placement.
+- **Boundaries.** The inlet and outlet planes are rebuilt from the post-stream populations of planes 1 and nz-2, as in the serial code, then collided.
+- **Cheaper neighbour lookup.** X/Y wrap-around uses compare-and-adjust instead of integer modulo.
+- **Labelled kernels.** Every parallel region is named (`stream_collide_plane`, `stream_plane_pre`, `collide_from_pre`, `inlet_bc_collide`, `outlet_bc_collide`, `initialize_plane`, `scan_plane_stats`, `gather_plane_fields`, `compute_vorticity`), so Kokkos Tools such as `kp_kernel_timer` list them by name. The small per-cell kernels (`compute_moments`, `smagorinsky_tau`, `bgk_relax`, `stream_pull_cell`, `bounce_back_cell`) remain separate functions for ordinary profilers.
+- **Throughput output.** Progress lines show running MLUPS (million lattice-node updates per second) and the run ends with the time spent stepping versus diagnostics and output.
+
+Differences from the serial build:
+
+- **Instability is detected at snapshot time.** Device kernels cannot throw, so non-finite or non-positive density is caught by the diagnostic scan every `--every` steps, not on the step where it first appears.
+- **Forces are not bitwise reproducible across thread counts.** Summation order changes, giving differences around 1e-12 relative. In small comparison runs (with and without Smagorinsky and canopy) the mean Cd matched the serial build to 10 digits, density and the solid mask were identical, and velocity and vorticity differed by float rounding (up to about 1e-9).
+- **Launch count.** A step launches about one kernel per z-plane (plus a few for the two boundary-adjacent planes). This is negligible on OpenMP but is the quantity to revisit for accelerator backends.
+
+The code follows Kokkos portability rules (data only in `Kokkos::View`, kernels capture a trivially copyable `State` and never `this`, no exceptions or `std::` containers in kernels, lattice constants carried in a struct, `plane(xy, q)` indexing so the default layout adapts per backend), so other execution spaces should not need changes to the kernels. Only OpenMP has been built and tested.
+
+### Getting good thread scaling
+
+`htop` showing 100% on every thread does **not** mean the threads are doing useful work: OpenMP threads spin while waiting at barriers, and a core stalled on memory also counts as busy. Use MLUPS instead.
+
+```sh
+scripts/thread_scaling.sh build-openmp/lbm_3d_openmp          # 1,2,4,... up to nproc threads
+```
+
+It prints MLUPS and speedup per thread count on a grid with the same plane size as the default run:
+
+| Pattern | Meaning |
+|---|---|
+| MLUPS keeps rising with threads | compute-bound; scaling is healthy |
+| MLUPS flattens after 2 to 4 threads | memory-bandwidth-bound; more threads cannot help much |
+| MLUPS falls at high thread counts | oversubscription, SMT, container/VM CPU limits, or NUMA |
+
+Settings that matter on real hardware:
+
+- Set `OMP_PROC_BIND=spread OMP_PLACES=cores` (or `threads`) so threads are pinned. For a bandwidth-bound run on an SMT machine, try one thread per physical core.
+- On multi-socket or many-NUMA-domain machines, check `numactl -H`; pinned threads plus the per-plane first-touch placement keep data local, and `numactl --interleave=all` is a fallback.
+- Inside Docker or a VM, check the CPU quota: a limit below the thread count makes spinning threads throttle each other.
 
 ## Visualize the simulation in ParaView
 
@@ -76,6 +152,6 @@ Solid points have zero velocity, speed, and vorticity, and density is set to 1 a
 
 ## Verification
 
-`ctest` runs a small solver smoke test. When VTK Python modules are available it also runs `lbm_3d_vti_reader`, which generates fresh initial and final snapshots and uses VTK's XML reader to check dimensions, coordinates, arrays, values, and a nonempty obstacle contour. The original legacy files were readable by VTK in the checked sample; no specific corruption was established. XML ImageData makes the array types, association, byte order, and binary block lengths explicit.
+`ctest` runs a small solver smoke test (`lbm_3d_smoke` for the serial build, `lbm_3d_openmp_smoke` for the OpenMP build). When VTK Python modules and `tests/test_vti.py` are available it also runs `lbm_3d_vti_reader` (`lbm_3d_openmp_vti_reader` for the OpenMP build), which generates fresh initial and final snapshots and uses VTK's XML reader to check dimensions, coordinates, arrays, values, and a nonempty obstacle contour. The original legacy files were readable by VTK in the checked sample; no specific corruption was established. XML ImageData makes the array types, association, byte order, and binary block lengths explicit.
 
 **Limitations:** This is an educational low-Reynolds-number solver. It is not validated for actual turbulent airflow, drag prediction, or flight performance. The voxelized surface has staircasing, the boundary conditions are approximate, and periodic crossflow boundaries may interact with the wake. The four rear plates are fixed throughout the simulation.
