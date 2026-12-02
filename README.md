@@ -1,9 +1,9 @@
 # D3Q19 Lattice Boltzmann Method
 
 A C++17 educational 3D computational fluid dynamics (CFD) solver with serial,
-Kokkos/OpenMP and Kokkos/CUDA implementations. The simulation uses a Cartesian
-D3Q19 lattice and a voxelized solid boundary. A standalone Kokkos Hello World
-example is also included.
+Kokkos/OpenMP, Kokkos/CUDA and hybrid CUDA + OpenMP implementations. The
+simulation uses a Cartesian D3Q19 lattice and a voxelized solid boundary.
+A standalone Kokkos Hello World example is also included.
 
 ## Repository structure
 
@@ -12,19 +12,22 @@ example is also included.
 | `serial/` | Single-threaded C++ implementation | `lbm_3d` |
 | `openmp/` | Kokkos/OpenMP CPU implementation | `lbm_3d_openmp` |
 | `cuda/` | Kokkos/CUDA GPU implementation | `lbm_kokkos` |
+| `cuda-openmp/` | Hybrid CUDA and OpenMP implementation | `lbm_cuda_openmp` |
 | `hello_world/` | Minimal Kokkos example | `HelloKokkos` |
-| `scripts/` | OpenMP thread-scaling benchmark | — |
 
 ## Build
 
-Requirements: CMake 3.22 or newer, a C++17 compiler and Git. The OpenMP build
-requires compiler support for OpenMP. The CUDA build requires CUDA Toolkit
-(`nvcc` on `PATH`) and a compatible host compiler. A compatible NVIDIA GPU is
-required to run the CUDA executable, but not to compile it.
+Requirements: CMake 3.22 or newer, a C++17 compiler and Git. The OpenMP and
+CUDA + OpenMP builds require compiler support for OpenMP. The CUDA and
+CUDA + OpenMP builds require CUDA Toolkit (`nvcc` on `PATH`) and a compatible
+host compiler. A compatible NVIDIA GPU is required to run the CUDA
+executables, but not to compile them.
 
-CMake fetches Kokkos automatically when required. An Internet connection is
-needed for the initial download. Run the following commands from the repository
-root. Each directory is an independent CMake project.
+CMake fetches Kokkos automatically when required, except for the CUDA + OpenMP
+implementation, which requires an existing Kokkos installation with both CUDA
+and OpenMP enabled. An Internet connection is needed for the initial download.
+Run the following commands from the repository root. Each directory is an
+independent CMake project.
 
 ### Serial
 
@@ -56,6 +59,23 @@ This example targets compute capability 8.6 (e.g. NVIDIA RTX 30 series) and
 uses GCC 15 as the CUDA host compiler. Adjust the architecture and compiler
 paths for the target GPU and installed toolkit. Use a fresh build directory
 when changing compilers. Kokkos 4.7.03 is fetched with CUDA enabled.
+
+### CUDA + OpenMP
+
+```sh
+env NVCC_WRAPPER_DEFAULT_COMPILER=/usr/bin/g++-15 \
+  cmake -S cuda-openmp -B build-cuda-openmp \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CXX_COMPILER=/path/to/kokkos/bin/nvcc_wrapper \
+    -DCMAKE_PREFIX_PATH=/path/to/kokkos/install &&
+env NVCC_WRAPPER_DEFAULT_COMPILER=/usr/bin/g++-15 \
+  cmake --build build-cuda-openmp --parallel
+```
+
+Replace the Kokkos paths with those of an existing installation compiled
+with both CUDA and OpenMP enabled for the target GPU. CUDA performs the
+numerical computations, while OpenMP parallelizes host-side geometry
+initialization, field copying and VTK buffer preparation.
 
 ### Hello World
 
