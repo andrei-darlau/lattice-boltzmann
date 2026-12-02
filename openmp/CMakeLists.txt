@@ -1,4 +1,4 @@
-# Kokkos / OpenMP build of the same solver (source: ../src/lbm_3d_kokkos.cpp).
+# Kokkos / OpenMP build of the same solver (source: lbm_3d_kokkos.cpp).
 #
 #   cmake -S openmp -B build-openmp -DCMAKE_BUILD_TYPE=Release
 #   cmake --build build-openmp
@@ -50,7 +50,7 @@ else()
     "or enable -DLBM_FETCH_KOKKOS=ON.")
 endif()
 
-add_executable(lbm_3d_openmp ../src/lbm_3d_kokkos.cpp)
+add_executable(lbm_3d_openmp lbm_3d_kokkos.cpp)
 target_compile_features(lbm_3d_openmp PRIVATE cxx_std_17)
 target_link_libraries(lbm_3d_openmp PRIVATE Kokkos::kokkos)
 if(MSVC)

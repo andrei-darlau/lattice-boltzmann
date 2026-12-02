@@ -1,0 +1,666 @@
+// Kokkos D3Q19 LBM: one work item per lattice cell.
+// Collision in place, pull streaming into a second full-domain View,
+// then non-equilibrium extrapolation at the open boundaries.
+// Geometry setup and VTK/CSV serialization remain host-side.
+// Population storage is direction-major (LayoutLeft, cell index contiguous).
+// Build with Kokkos 4.x or newer, with CUDA enabled for NVIDIA GPUs.
+
+#include <Kokkos_Core.hpp>
+#include <Kokkos_MathematicalFunctions.hpp>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <sstream>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#if defined(LBM_ALLOW_INLINE)
+#define LBM_HOT
+#elif defined(__GNUC__) || defined(__clang__)
+#define LBM_HOT __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define LBM_HOT __declspec(noinline)
+#else
+#define LBM_HOT
+#endif
+
+namespace {
+constexpr int Q = 19;
+// Trivially copyable stencil: captured by value in device lambdas.
+struct Stencil {
+  int cx[Q], cy[Q], cz[Q], opposite[Q];
+  double weight[Q];
+};
+constexpr Stencil lattice = {
+    {0, 1,-1, 0, 0, 0, 0, 1,-1, 1,-1, 1,-1, 1,-1, 0, 0, 0, 0},
+    {0, 0, 0, 1,-1, 0, 0, 1,-1,-1, 1, 0, 0, 0, 0, 1,-1, 1,-1},
+    {0, 0, 0, 0, 0, 1,-1, 0, 0, 0, 0, 1,-1,-1, 1, 1,-1,-1, 1},
+    {0, 2,1, 4,3, 6,5, 8,7, 10,9, 12,11, 14,13, 16,15, 18,17},
+    {1.0/3.0,
+     1.0/18.0,1.0/18.0,1.0/18.0,1.0/18.0,1.0/18.0,1.0/18.0,
+     1.0/36.0,1.0/36.0,1.0/36.0,1.0/36.0,1.0/36.0,1.0/36.0,
+     1.0/36.0,1.0/36.0,1.0/36.0,1.0/36.0,1.0/36.0,1.0/36.0}
+};
+using Exec = Kokkos::DefaultExecutionSpace;
+using Memory = Exec::memory_space;
+using Index = std::int64_t;
+using Policy = Kokkos::RangePolicy<Exec, Kokkos::IndexType<Index>>;
+using Populations = Kokkos::View<double**, Kokkos::LayoutLeft, Memory>;
+using Mask = Kokkos::View<std::uint8_t*, Memory>;
+using DeviceFields = Kokkos::View<float**, Kokkos::LayoutLeft, Memory>;
+
+struct Config {
+  int nx = 288, ny = 288, nz = 672;
+  int steps = 500, every = 250;
+  int force_every = 10;
+  double u_in = 0.045;
+  double reynolds = 35.0; // nominal Re using full maximum body diameter
+  double smagorinsky = 0.0; // experimental eddy-viscosity option, off by default
+  bool canopy = false;
+  double canopy_gap = 4.0, canopy_radius = 1.6;
+  std::string out = "output_3d";
+};
+struct Macros { double rho, ux, uy, uz; };
+
+void usage(const char* name) {
+  std::cout << "Usage: " << name << " [--nx N] [--ny N] [--nz N]"
+               " [--steps N] [--every N] [--u U] [--re RE]"
+               " [--smagorinsky CS] [--canopy 0|1] [--canopy-gap G]"
+               " [--canopy-radius R] [--force-every N] [--out DIRECTORY]\n"
+               "Canopy defaults to 0; gap and radius are in body radii (defaults 4.0 and 1.6); "
+               "force output defaults to every 10 steps.\n"
+               "Kokkos D3Q19 LBM around a GENERIC ogive/cylinder/boattail solid, +Z flow.\n";
+}
+Config parse_args(int argc, char** argv) {
+  Config c;
+  for (int k=1; k<argc; ++k) {
+    std::string a=argv[k];
+    if (a=="--help" || a=="-h") { throw std::invalid_argument("Use --help by itself"); }
+    if (k+1==argc) throw std::invalid_argument("Missing argument after " + a);
+    const std::string v=argv[++k];
+    if (a=="--nx") c.nx=std::stoi(v);
+    else if (a=="--ny") c.ny=std::stoi(v);
+    else if (a=="--nz") c.nz=std::stoi(v);
+    else if (a=="--steps") c.steps=std::stoi(v);
+    else if (a=="--every") c.every=std::stoi(v);
+    else if (a=="--force-every") c.force_every=std::stoi(v);
+    else if (a=="--canopy") {
+      if (v!="0" && v!="1") throw std::invalid_argument("Require --canopy 0 or 1");
+      c.canopy=(v=="1");
+    }
+    else if (a=="--canopy-gap") c.canopy_gap=std::stod(v);
+    else if (a=="--canopy-radius") c.canopy_radius=std::stod(v);
+    else if (a=="--u") c.u_in=std::stod(v);
+    else if (a=="--re") c.reynolds=std::stod(v);
+    else if (a=="--smagorinsky") c.smagorinsky=std::stod(v);
+    else if (a=="--out") c.out=v;
+    else throw std::invalid_argument("Unknown option: " + a);
+  }
+  if (c.nx<28 || c.ny<28 || c.nz<64 || c.steps<1 || c.every<1)
+    throw std::invalid_argument("Grid must be at least 28x28x64; steps/every >= 1");
+  if (c.force_every<1 || !std::isfinite(c.canopy_gap) || c.canopy_gap<0 ||
+      !std::isfinite(c.canopy_radius) || c.canopy_radius<=0)
+    throw std::invalid_argument("Require force-every >= 1, finite canopy-gap >= 0 and canopy-radius > 0");
+  if (!(c.u_in>0 && c.u_in<0.12) || !(c.reynolds>0) ||
+      !(c.smagorinsky>=0.0 && c.smagorinsky<=0.2))
+    throw std::invalid_argument("Require 0<u<0.12, Re>0, 0<=Cs<=0.2");
+  if (c.out.empty()) throw std::invalid_argument("Output directory must not be empty");
+  return c;
+}
+KOKKOS_INLINE_FUNCTION std::size_t idx(int x,int y,int z,int nx,int ny) {
+  return (static_cast<std::size_t>(z)*ny + y)*nx + x;
+}
+
+// ---------------------------------------------------------------------------
+// LBM primitives
+// ---------------------------------------------------------------------------
+
+// Device-callable numerical primitives; the per-cell formulas are unchanged.
+KOKKOS_INLINE_FUNCTION double feq(const Stencil& s, int q, double rho,
+                                  double ux, double uy, double uz) {
+  const double cu=s.cx[q]*ux+s.cy[q]*uy+s.cz[q]*uz;
+  const double uu=ux*ux+uy*uy+uz*uz;
+  return s.weight[q]*rho*(1.0+3.0*cu+4.5*cu*cu-1.5*uu);
+}
+
+KOKKOS_INLINE_FUNCTION bool compute_moments(const Stencil& s, const double* f,
+                                          Macros& m) {
+  double rho=0,mx=0,my=0,mz=0;
+  for(int q=0;q<Q;++q) {
+    rho+=f[q]; mx+=s.cx[q]*f[q]; my+=s.cy[q]*f[q]; mz+=s.cz[q]*f[q];
+  }
+  if (!Kokkos::isfinite(rho) || !(rho>0.0)) return false;
+  m={rho,mx/rho,my/rho,mz/rho};
+  return Kokkos::isfinite(m.ux) && Kokkos::isfinite(m.uy) && Kokkos::isfinite(m.uz);
+}
+
+KOKKOS_INLINE_FUNCTION bool read_moments(const Stencil& s, const Populations& f,
+                                       Index i, Macros& m) {
+  double local[Q];
+  for(int q=0;q<Q;++q) local[q]=f(i,q);
+  return compute_moments(s,local,m);
+}
+
+KOKKOS_INLINE_FUNCTION double smagorinsky_tau(const Stencil& s, const double* fi,
+                                             const Macros& m,double tau0,double cs) {
+  double pxx=0,pyy=0,pzz=0,pxy=0,pxz=0,pyz=0;
+  for(int q=0;q<Q;++q) {
+    const double neq=fi[q]-feq(s,q,m.rho,m.ux,m.uy,m.uz);
+    pxx+=s.cx[q]*s.cx[q]*neq; pyy+=s.cy[q]*s.cy[q]*neq;
+    pzz+=s.cz[q]*s.cz[q]*neq; pxy+=s.cx[q]*s.cy[q]*neq;
+    pxz+=s.cx[q]*s.cz[q]*neq; pyz+=s.cy[q]*s.cz[q]*neq;
+  }
+  const double norm=Kokkos::sqrt(pxx*pxx+pyy*pyy+pzz*pzz+
+                                2*(pxy*pxy+pxz*pxz+pyz*pyz));
+  const double cs2=cs*cs;
+  return 0.5*(tau0+Kokkos::sqrt(tau0*tau0+36.0/Kokkos::sqrt(2.0)*cs2*norm/m.rho));
+}
+
+KOKKOS_INLINE_FUNCTION void bgk_relax(const Stencil& s,double* fi,
+                                     const Macros& m,double omega) {
+  for(int q=0;q<Q;++q) {
+    const double eq=feq(s,q,m.rho,m.ux,m.uy,m.uz);
+    fi[q]=fi[q]-omega*(fi[q]-eq);
+  }
+}
+
+// Translate a flattened index into Cartesian coordinates.
+KOKKOS_INLINE_FUNCTION void coordinates(Index i,int nx,int ny,int& x,int& y,int& z) {
+  x=static_cast<int>(i%nx);
+  const Index yz=i/nx;
+  y=static_cast<int>(yz%ny);
+  z=static_cast<int>(yz/ny);
+}
+
+// ---------------------------------------------------------------------------
+// Geometry primitives
+// ---------------------------------------------------------------------------
+
+// The ogive profile is defined in lattice units, not physical dimensions.
+// s = distance from the front tip; 0 <= s <= nose_length.
+// The formula gives R(0)=0 and R(L)=radius, with zero slope at R(L).
+inline double tangent_ogive(double s, double nose_length, double radius) {
+  if (s <= 0.0) return 0.0;
+  if (s >= nose_length) return radius;
+  const double rho = (nose_length*nose_length + radius*radius)/(2.0*radius);
+  return std::sqrt(std::max(0.0, rho*rho - (nose_length-s)*(nose_length-s)))
+         + radius - rho;
+}
+
+// Generic surface of revolution used directly by the LBM solid-mask builder
+struct RevolvedProfile {
+  double tip, nose_end, barrel_end, tail_end, max_radius, end_radius;
+
+  double radius_at(double z) const {
+    if (z < tip || z > tail_end) return 0.0;
+    if (z < nose_end) return tangent_ogive(z-tip, nose_end-tip, max_radius);
+    if (z < barrel_end) return max_radius;
+    const double t=(z-barrel_end)/(tail_end-barrel_end);
+    return max_radius + t*(end_radius-max_radius);
+  }
+};
+
+// Four identical rectangular plates. Folding the cross-section into one
+// quadrant makes the pairs along X and Y exact quarter-turn copies.
+struct RearPlates {
+  double root_r, root_z, span, half_width, half_thickness;
+  double axial, radial;  // components of the unit vector along the span
+
+  bool inside(double dx, double dy, double z) const {
+    const double x=std::abs(dx), y=std::abs(dy);
+    const double dz=z-root_z;
+    auto within_span = [&](double distance) {
+      const double dr=distance-root_r;
+      const double along=dr*radial+dz*axial;
+      const double normal=dz*radial-dr*axial;
+      return along>=0 && along<=span && std::abs(normal)<=half_thickness;
+    };
+    return (y<=half_width && within_span(x)) || (x<=half_width && within_span(y));
+  }
+};
+
+struct Canopy {
+  double xc, yc, zc, R, thick;
+  bool inside(double x,double y,double z) const {
+    const double dx=x-xc, dy=y-yc, dz=z-zc;
+    const double dist=std::sqrt(dx*dx+dy*dy+dz*dz);
+    return dz>=0 && dist>=R-thick && dist<=R;
+  }
+};
+
+// Output fields gathered for VTK / diagnostics
+struct Fields {
+  std::vector<float> ux, uy, uz, rho, wmag;
+};
+struct FlowStats { double minrho, maxrho, maxu; };
+
+class Solver {
+ public:
+  explicit Solver(Config c) : cfg_(std::move(c)),
+      n_(static_cast<std::size_t>(cfg_.nx)*cfg_.ny*cfg_.nz),
+      solid_(n_,0) {
+    configure_physics();
+    configure_body_profile();
+    configure_canopy();
+    configure_rear_plates();
+    voxelize_geometry();
+    solid_device_=Mask(Kokkos::view_alloc(Kokkos::WithoutInitializing,"solid"),n_);
+    auto mask_host=Kokkos::create_mirror_view(solid_device_);
+    std::copy(solid_.begin(),solid_.end(),mask_host.data());
+    Kokkos::deep_copy(solid_device_,mask_host);
+    f_=Populations(Kokkos::view_alloc(Kokkos::WithoutInitializing,"populations_a"),n_,Q);
+    next_=Populations(Kokkos::view_alloc(Kokkos::WithoutInitializing,"populations_b"),n_,Q);
+    initialize_populations();
+  }
+
+  void run() {
+    std::filesystem::create_directories(cfg_.out);
+    const auto force_path=std::filesystem::path(cfg_.out)/"forces.csv";
+    std::ofstream forces(force_path);
+    if (!forces) throw std::runtime_error("Cannot write " + force_path.string());
+    forces << "step,Fx,Fy,Fz,Cd\n" << std::setprecision(17);
+    print_banner();
+    write_vtk(0);
+    for (int t=1;t<=cfg_.steps;++t) {
+      time_step();
+      accumulate_mean_cd(t);
+      if (t%cfg_.force_every==0 || t==cfg_.steps) write_force_row(forces,t);
+      if (t%cfg_.every==0 || t==cfg_.steps) {
+        report(t);
+        write_vtk(t);
+      }
+    }
+    if (!forces) throw std::runtime_error("Error writing " + force_path.string());
+    std::cout << "Mean Cd over last 25% of steps: " << std::setprecision(10)
+              << cd_sum_/cd_count_ << '\n';
+  }
+
+ private:
+  Config cfg_;
+  std::size_t n_;
+  std::vector<std::uint8_t> solid_;
+  Mask solid_device_;
+  Populations f_, next_;
+  double radius_=0, viscosity_=0, tau_=0;
+  double xc_=0, yc_=0;
+  RevolvedProfile profile_{};
+  Canopy canopy_{};
+  RearPlates plates_{};
+  double fx_=0, fy_=0, fz_=0, cd_sum_=0;
+  int cd_count_=0;
+
+  // ======================= SETUP =========================================
+
+  // Body radius, viscosity and relaxation time from Re and inlet speed.
+  void configure_physics() {
+    radius_=std::min(cfg_.nx,cfg_.ny)/8.5;
+    const double diameter=2.0*radius_;
+    viscosity_=cfg_.u_in*diameter/cfg_.reynolds;
+    tau_=0.5+3.0*viscosity_;
+    if (tau_<0.515)
+      throw std::invalid_argument("tau too near 0.5 for this educational BGK solver; lower Re");
+    xc_=(cfg_.nx-1.0)/2.0;
+    yc_=(cfg_.ny-1.0)/2.0;
+  }
+
+  // The central body is a continuous radial profile around the Z axis:
+  //   x = cx + R(z)*cos(phi), y = cy + R(z)*sin(phi).
+  // Arbitrary dimensionless ratios describe a generic test body.
+  void configure_body_profile() {
+    const double start=0.16*cfg_.nz;
+    const double nose_length=2.8*radius_;
+    const double mid_length=2.0*radius_;
+    const double tail_length=2.7*radius_;
+    profile_={start,
+              start+nose_length,
+              start+nose_length+mid_length,
+              start+nose_length+mid_length+tail_length,
+              radius_, 0.60*radius_};
+    if (profile_.tail_end>0.77*cfg_.nz)
+      throw std::invalid_argument("Shape too long for streamwise grid; increase --nz");
+  }
+
+  void configure_canopy() {
+    canopy_={xc_,yc_,profile_.tail_end+cfg_.canopy_gap*radius_,
+             cfg_.canopy_radius*radius_,2.0};
+    if (cfg_.canopy && canopy_.zc+canopy_.R>0.85*cfg_.nz)
+      throw std::invalid_argument("Canopy too long for streamwise grid; increase --nz");
+  }
+
+  void configure_rear_plates() {
+    // Pivot about the original span centerline's exit from the rear taper.
+    const double root_z=profile_.tail_end-0.5*radius_;
+    const double overlap=0.25*radius_;
+    const double degrees=std::acos(-1.0)/180.0;
+    const double taper_slope=(profile_.end_radius-radius_)/(profile_.tail_end-profile_.barrel_end);
+    const double previous_slope=std::tan(10.0*degrees);
+    const double mount_z=root_z+overlap*previous_slope/(1.0-taper_slope*previous_slope);
+    const double tilt=-30.0*degrees;  // toward the nose from the radial direction
+    const double axial=std::sin(tilt), radial=std::cos(tilt);
+    plates_=RearPlates{profile_.radius_at(mount_z)-overlap*radial,
+                       mount_z-overlap*axial, 1.875*radius_+overlap,
+                       radius_, std::max(0.75,0.10*radius_), axial, radial};
+  }
+
+  // Rasterise body + plates + optional canopy into the Cartesian solid mask.
+  void voxelize_geometry() {
+    std::size_t solid_count=0;
+    for(int z=0;z<cfg_.nz;++z) {
+      const double r=profile_.radius_at(static_cast<double>(z));
+      for(int y=0;y<cfg_.ny;++y) for(int x=0;x<cfg_.nx;++x) {
+        const auto i=idx(x,y,z,cfg_.nx,cfg_.ny);
+        const double dx=x-xc_, dy=y-yc_;
+        solid_[i]=(r>0.0 && dx*dx+dy*dy<=r*r) ||
+                  plates_.inside(dx,dy,z) ||
+                  (cfg_.canopy && canopy_.inside(x,y,z));
+        solid_count+=solid_[i];
+      }
+    }
+    if (!solid_count) throw std::runtime_error("No solid cells in geometry");
+  }
+
+ public:
+  // NVCC requires the enclosing methods of extended device lambdas to be public.
+  // Initial values for all cells in both buffers, including solid cells.
+  void initialize_populations() {
+    const auto f=f_, next=next_; const auto s=lattice;
+    const double u=cfg_.u_in;
+    Kokkos::parallel_for("LBM::initialize",Policy(0,n_),KOKKOS_LAMBDA(Index i) {
+      for(int q=0;q<Q;++q) {
+        const double v=feq(s,q,1.0,0.0,0.0,u);
+        f(i,q)=v; next(i,q)=v;
+      }
+    });
+    Exec().fence("LBM initialization complete");
+  }
+
+  // ======================= TIME STEP =====================================
+  // Each scalar reduction completes before returning its host result.
+  // Thus collision completes before streaming, and streaming before BCs.
+  void time_step() {
+    collide();
+    stream();
+    set_open_boundaries();
+    std::swap(f_,next_); // O(1): swap View handles, not population data
+  }
+
+  // Each work item owns one lattice cell, so in-place collision is safe.
+  void collide() {
+    const auto f=f_; const auto mask=solid_device_; const auto s=lattice;
+    const double tau=tau_, cs=cfg_.smagorinsky;
+    Index invalid=0;
+    Kokkos::parallel_reduce("LBM::collision",Policy(0,n_),
+      KOKKOS_LAMBDA(Index i,Index& bad) {
+        if(mask(i)) return;
+        double fi[Q];
+        for(int q=0;q<Q;++q) fi[q]=f(i,q);
+        Macros m;
+        if(!compute_moments(s,fi,m)) { ++bad; return; }
+        const double local_tau=(cs>0.0)?smagorinsky_tau(s,fi,m,tau,cs):tau;
+        if(!Kokkos::isfinite(local_tau) || !(local_tau>0.0)) { ++bad; return; }
+        bgk_relax(s,fi,m,1.0/local_tau);
+        for(int q=0;q<Q;++q) f(i,q)=fi[q];
+      },Kokkos::Sum<Index>(invalid));
+    if(invalid) throw std::runtime_error("Invalid density, velocity or tau during collision");
+  }
+
+  // Pull from the read-only post-collision buffer. All work items write
+  // distinct destinations in next_. Momentum exchange uses a 3-way reduction.
+  void stream() {
+    const int nx=cfg_.nx,ny=cfg_.ny,nz=cfg_.nz;
+    const Index plane=static_cast<Index>(nx)*ny;
+    const auto f=f_, next=next_; const auto mask=solid_device_; const auto s=lattice;
+    double fx=0,fy=0,fz=0;
+    Kokkos::parallel_reduce("LBM::stream_bounce_back",Policy(plane,plane*(nz-1)),
+      KOKKOS_LAMBDA(Index i,double& sx_force,double& sy_force,double& sz_force) {
+        if(mask(i)) return;
+        int x,y,z; coordinates(i,nx,ny,x,y,z);
+        double lx=0,ly=0,lz=0;
+        for(int q=0;q<Q;++q) {
+          int sx=x-s.cx[q],sy=y-s.cy[q];
+          if(sx<0) sx+=nx; else if(sx>=nx) sx-=nx;
+          if(sy<0) sy+=ny; else if(sy>=ny) sy-=ny;
+          const auto source=idx(sx,sy,z-s.cz[q],nx,ny);
+          if(mask(source)) {
+            const int oq=s.opposite[q];
+            const double reflected=f(i,oq);
+            next(i,q)=reflected;
+            lx+=2*reflected*s.cx[oq];
+            ly+=2*reflected*s.cy[oq];
+            lz+=2*reflected*s.cz[oq];
+          } else {
+            next(i,q)=f(source,q);
+          }
+        }
+        sx_force+=lx; sy_force+=ly; sz_force+=lz;
+      },Kokkos::Sum<double>(fx),Kokkos::Sum<double>(fy),Kokkos::Sum<double>(fz));
+    fx_=fx; fy_=fy; fz_=fz;
+  }
+
+  // Both independent open faces are updated from already-streamed interior
+  // values. Each work item handles one boundary cell; no cross-thread writes.
+  void set_open_boundaries() {
+    const Index plane=static_cast<Index>(cfg_.nx)*cfg_.ny;
+    const int nz=cfg_.nz; const double u=cfg_.u_in;
+    const auto next=next_; const auto s=lattice;
+    Index invalid=0;
+    Kokkos::parallel_reduce("LBM::open_boundaries",Policy(0,2*plane),
+      KOKKOS_LAMBDA(Index j,Index& bad) {
+        const bool inlet=j<plane;
+        const Index xy=inlet?j:j-plane;
+        const Index dest=inlet?xy:xy+(nz-1)*plane;
+        const Index adj=inlet?xy+plane:xy+(nz-2)*plane;
+        Macros a;
+        if(!read_moments(s,next,adj,a)) { ++bad; return; }
+        for(int q=0;q<Q;++q) {
+          const double eq=inlet?feq(s,q,a.rho,0,0,u):feq(s,q,1.0,a.ux,a.uy,a.uz);
+          next(dest,q)=eq+next(adj,q)-feq(s,q,a.rho,a.ux,a.uy,a.uz);
+        }
+      },Kokkos::Sum<Index>(invalid));
+    if(invalid) throw std::runtime_error("Invalid density or velocity at open boundary");
+  }
+
+  // ======================= DIAGNOSTICS ===================================
+
+  double cd() const {
+    const double pi=std::acos(-1.0);
+    return fz_/(0.5*cfg_.u_in*cfg_.u_in*pi*radius_*radius_);
+  }
+
+  void accumulate_mean_cd(int t) {
+    if (t>cfg_.steps*3LL/4) { cd_sum_+=cd(); ++cd_count_; }
+  }
+
+  void write_force_row(std::ostream& forces,int t) const {
+    forces << t << ',' << fx_ << ',' << fy_ << ',' << fz_ << ',' << cd() << '\n';
+  }
+
+  void print_banner() const {
+    std::cout << "Kokkos D3Q19 BGK (" << Exec::name() << "), grid " << cfg_.nx << 'x' << cfg_.ny << 'x' << cfg_.nz
+              << ", generic ogive body radius=" << radius_
+              << ", U=" << cfg_.u_in << ", Re=" << cfg_.reynolds
+              << ", nu=" << viscosity_ << ", tau=" << tau_
+              << ", Cs=" << cfg_.smagorinsky << "\n";
+  }
+
+  // Reduce min/max density, maximum speed and invalid count in one pass.
+  FlowStats scan_flow_stats() const {
+    const auto f=f_; const auto mask=solid_device_; const auto s=lattice;
+    double lo=0,hi=0,maxu=0; Index invalid=0;
+    Kokkos::parallel_reduce("LBM::flow_stats",Policy(0,n_),
+      KOKKOS_LAMBDA(Index i,double& l,double& h,double& v,Index& bad) {
+        if(mask(i)) return;
+        Macros m;
+        if(!read_moments(s,f,i,m)) { ++bad; return; }
+        const double speed=Kokkos::sqrt(m.ux*m.ux+m.uy*m.uy+m.uz*m.uz);
+        if(m.rho<l) l=m.rho;
+        if(m.rho>h) h=m.rho;
+        if(speed>v) v=speed;
+      },Kokkos::Min<double>(lo),Kokkos::Max<double>(hi),Kokkos::Max<double>(maxu),
+        Kokkos::Sum<Index>(invalid));
+    if(invalid) throw std::runtime_error("Invalid flow state during diagnostics");
+    return {lo,hi,maxu};
+  }
+
+  void report(int t) const {
+    const FlowStats s=scan_flow_stats();
+    if (s.minrho<0.3 || s.maxrho>2.0 || s.maxu>0.35)
+      throw std::runtime_error("Flow became unstable; reduce U/Re or refine grid");
+    std::cout << "step " << std::setw(6) << t << " | rho ["
+              << std::fixed << std::setprecision(5)
+              << s.minrho << ", " << s.maxrho << "] | max |u|=" << s.maxu
+              << " | Fx=" << fx_ << " Fy=" << fy_ << " Fz=" << fz_
+              << " Cd=" << cd() << '\n';
+  }
+
+  // ======================= OUTPUT ========================================
+
+  // GPU diagnostics: columns 0..4 are ux, uy, uz, rho, vorticity magnitude.
+  // Transfer only these float output fields to the CPU, not 19 populations.
+  void gather_fields(Fields& F) const {
+    const auto f=f_; const auto mask=solid_device_; const auto s=lattice;
+    DeviceFields fields(Kokkos::view_alloc(Kokkos::WithoutInitializing,"vtk_fields"),n_,5);
+    Index invalid=0;
+    Kokkos::parallel_reduce("LBM::gather_fields",Policy(0,n_),
+      KOKKOS_LAMBDA(Index i,Index& bad) {
+        if(mask(i)) {
+          fields(i,0)=fields(i,1)=fields(i,2)=fields(i,4)=0.0f;
+          fields(i,3)=1.0f;
+          return;
+        }
+        Macros m;
+        if(!read_moments(s,f,i,m)) { ++bad; return; }
+        fields(i,0)=static_cast<float>(m.ux);
+        fields(i,1)=static_cast<float>(m.uy);
+        fields(i,2)=static_cast<float>(m.uz);
+        fields(i,3)=static_cast<float>(m.rho);
+        fields(i,4)=0.0f;
+      },Kokkos::Sum<Index>(invalid));
+    if(invalid) throw std::runtime_error("Invalid flow state during field gathering");
+    compute_vorticity(fields);
+    Exec().fence("LBM fields ready for host output");
+    const auto host=Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),fields);
+    F.ux.resize(n_); F.uy.resize(n_); F.uz.resize(n_); F.rho.resize(n_); F.wmag.resize(n_);
+    for(std::size_t i=0;i<n_;++i) {
+      F.ux[i]=host(i,0); F.uy[i]=host(i,1); F.uz[i]=host(i,2);
+      F.rho[i]=host(i,3); F.wmag[i]=host(i,4);
+    }
+  }
+
+  // Curl from the already-gathered float velocity field, as in the serial code.
+  void compute_vorticity(DeviceFields fields) const {
+    const int nx=cfg_.nx,ny=cfg_.ny,nz=cfg_.nz;
+    const auto mask=solid_device_;
+    Kokkos::parallel_for("LBM::vorticity",Policy(0,n_),KOKKOS_LAMBDA(Index i) {
+      if(mask(i)) return;
+      int x,y,z; coordinates(i,nx,ny,x,y,z);
+      const auto xm=idx(x==0?nx-1:x-1,y,z,nx,ny);
+      const auto xp=idx(x==nx-1?0:x+1,y,z,nx,ny);
+      const auto ym=idx(x,y==0?ny-1:y-1,z,nx,ny);
+      const auto yp=idx(x,y==ny-1?0:y+1,z,nx,ny);
+      const auto zm=idx(x,y,z==0?0:z-1,nx,ny);
+      const auto zp=idx(x,y,z==nz-1?nz-1:z+1,nx,ny);
+      const double dz=(z==0 || z==nz-1)?1.0:2.0;
+      const double wx=(fields(yp,2)-fields(ym,2))/2-(fields(zp,1)-fields(zm,1))/dz;
+      const double wy=(fields(zp,0)-fields(zm,0))/dz-(fields(xp,2)-fields(xm,2))/2;
+      const double wz=(fields(xp,1)-fields(xm,1))/2-(fields(yp,0)-fields(ym,0))/2;
+      fields(i,4)=static_cast<float>(Kokkos::sqrt(wx*wx+wy*wy+wz*wz));
+    });
+  }
+
+ private:
+  // VTK XML appended data uses explicitly little-endian byte counts and values.
+  static void little_endian(std::ostream& out, std::uint64_t value, int bytes) {
+    for (int i=0; i<bytes; ++i)
+      out.put(static_cast<char>((value >> (8*i)) & 0xff));
+  }
+  static void write_float(std::ostream& out, float value) {
+    static_assert(sizeof(float)==4 && std::numeric_limits<float>::is_iec559,
+                  "VTK Float32 requires IEEE 754 float");
+    std::uint32_t bits;
+    std::memcpy(&bits,&value,sizeof(bits));
+    little_endian(out,bits,4);
+  }
+
+  // Serialise the gathered fields as a binary .vti ImageData file.
+  LBM_HOT void write_vti(int t,const Fields& F) const {
+    const int nx=cfg_.nx,ny=cfg_.ny,nz=cfg_.nz;
+    std::ostringstream name;
+    name << "flow_" << std::setw(6) << std::setfill('0') << t << ".vti";
+    const auto filename=(std::filesystem::path(cfg_.out)/name.str());
+    std::ofstream out(filename, std::ios::binary);
+    if (!out) throw std::runtime_error("Cannot write " + filename.string());
+
+    // Offsets count bytes from the first byte after the appended-data underscore.
+    // Each raw block starts with a UInt64 byte count, followed by its payload.
+    const std::uint64_t count=static_cast<std::uint64_t>(n_);
+    const std::uint64_t vector_bytes=count*3*4, scalar_bytes=count*4;
+    const std::uint64_t speed_offset=8+vector_bytes;
+    const std::uint64_t density_offset=speed_offset+8+scalar_bytes;
+    const std::uint64_t curl_offset=density_offset+8+scalar_bytes;
+    const std::uint64_t solid_offset=curl_offset+8+scalar_bytes;
+    out << "<?xml version=\"1.0\"?>\n"
+           "<VTKFile type=\"ImageData\" version=\"1.0\" byte_order=\"LittleEndian\" header_type=\"UInt64\">\n"
+           "  <ImageData WholeExtent=\"0 " << nx-1 << " 0 " << ny-1 << " 0 " << nz-1
+        << "\" Origin=\"0 0 0\" Spacing=\"1 1 1\">\n"
+           "    <Piece Extent=\"0 " << nx-1 << " 0 " << ny-1 << " 0 " << nz-1 << "\">\n"
+           "      <PointData Scalars=\"speed\" Vectors=\"velocity\">\n"
+           "        <DataArray type=\"Float32\" Name=\"velocity\" NumberOfComponents=\"3\" format=\"appended\" offset=\"0\"/>\n"
+           "        <DataArray type=\"Float32\" Name=\"speed\" format=\"appended\" offset=\"" << speed_offset << "\"/>\n"
+           "        <DataArray type=\"Float32\" Name=\"density\" format=\"appended\" offset=\"" << density_offset << "\"/>\n"
+           "        <DataArray type=\"Float32\" Name=\"vorticity_magnitude\" format=\"appended\" offset=\"" << curl_offset << "\"/>\n"
+           "        <DataArray type=\"UInt8\" Name=\"solid\" format=\"appended\" offset=\"" << solid_offset << "\"/>\n"
+           "      </PointData>\n      <CellData/>\n    </Piece>\n  </ImageData>\n"
+           "  <AppendedData encoding=\"raw\">_";
+    little_endian(out,vector_bytes,8);
+    for(std::size_t i=0;i<n_;++i) {
+      write_float(out,F.ux[i]); write_float(out,F.uy[i]); write_float(out,F.uz[i]);
+    }
+    little_endian(out,scalar_bytes,8);
+    for(std::size_t i=0;i<n_;++i)
+      write_float(out,std::sqrt(F.ux[i]*F.ux[i]+F.uy[i]*F.uy[i]+F.uz[i]*F.uz[i]));
+    little_endian(out,scalar_bytes,8);
+    for (float v:F.rho) write_float(out,v);
+    little_endian(out,scalar_bytes,8);
+    for (float v:F.wmag) write_float(out,v);
+    little_endian(out,count,8);
+    out.write(reinterpret_cast<const char*>(solid_.data()),
+              static_cast<std::streamsize>(solid_.size()));
+    out << "</AppendedData>\n</VTKFile>\n";
+    if(!out) throw std::runtime_error("Error writing " + filename.string());
+    std::cout << "wrote " << filename.string() << '\n';
+  }
+
+  void write_vtk(int t) const {
+    Fields F;
+    gather_fields(F);
+    write_vti(t,F);
+  }
+};
+} // namespace
+
+int main(int argc,char** argv) {
+  try {
+    Kokkos::ScopeGuard guard(argc,argv);
+    for(int k=1;k<argc;++k) {
+      const std::string arg=argv[k];
+      if(arg=="--help" || arg=="-h") { usage(argv[0]); return EXIT_SUCCESS; }
+    }
+    Solver(parse_args(argc,argv)).run();
+  }
+  catch(const std::exception& e) {
+    std::cerr << "Error: " << e.what() << '\n'; return EXIT_FAILURE;
+  }
+  return EXIT_SUCCESS;
+}

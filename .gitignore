@@ -11,6 +11,9 @@ CTestTestfile.cmake
 _deps
 CMakeUserPresets.json
 build/
+scipts/
+build-cuda/
+build-openmp
 
 .clangd
 # CLion
