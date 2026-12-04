@@ -5,12 +5,16 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-# Build Kokkos as part of this project, with CUDA enabled. No installed
-# Kokkos package or nvcc_wrapper path is needed. Kokkos handles the compiler
-# launcher automatically for an ordinary supported host C++ compiler.
+# Build Kokkos with CUDA by default or HIP when LBM_USE_HIP is enabled.
 include(FetchContent)
 set(LBM_KOKKOS_TAG "4.7.03" CACHE STRING "Kokkos release tag")
-set(Kokkos_ENABLE_CUDA ON CACHE BOOL "Enable NVIDIA CUDA backend" FORCE)
+option(LBM_USE_HIP "Use Kokkos HIP backend instead of CUDA" OFF)
+if(LBM_USE_HIP)
+  set(Kokkos_ENABLE_HIP ON CACHE BOOL "Enable AMD HIP backend" FORCE)
+  set(Kokkos_ENABLE_CUDA OFF CACHE BOOL "Disable CUDA backend" FORCE)
+else()
+  set(Kokkos_ENABLE_CUDA ON CACHE BOOL "Enable NVIDIA CUDA backend" FORCE)
+endif()
 set(Kokkos_ENABLE_SERIAL ON CACHE BOOL "Enable host serial backend" FORCE)
 set(Kokkos_ENABLE_OPENMP OFF CACHE BOOL "Disable OpenMP in CUDA build" FORCE)
 set(Kokkos_ENABLE_TESTS OFF CACHE BOOL "Disable Kokkos internal tests" FORCE)

@@ -134,12 +134,13 @@ KOKKOS_INLINE_FUNCTION double feq(const Stencil& s, int q, double rho,
   return s.weight[q]*rho*(1.0+3.0*cu+4.5*cu*cu-1.5*uu);
 }
 
-KOKKOS_INLINE_FUNCTION bool compute_moments(const Stencil& s, const double* f,
+KOKKOS_INLINE_FUNCTION bool compute_moments(const Stencil&, const double* f,
                                           Macros& m) {
-  double rho=0,mx=0,my=0,mz=0;
-  for(int q=0;q<Q;++q) {
-    rho+=f[q]; mx+=s.cx[q]*f[q]; my+=s.cy[q]*f[q]; mz+=s.cz[q]*f[q];
-  }
+  const double rho=f[0]+f[1]+f[2]+f[3]+f[4]+f[5]+f[6]+f[7]+f[8]+f[9]
+                  +f[10]+f[11]+f[12]+f[13]+f[14]+f[15]+f[16]+f[17]+f[18];
+  const double mx=f[1]-f[2]+f[7]-f[8]+f[9]-f[10]+f[11]-f[12]+f[13]-f[14];
+  const double my=f[3]-f[4]+f[7]-f[8]-f[9]+f[10]+f[15]-f[16]+f[17]-f[18];
+  const double mz=f[5]-f[6]+f[11]-f[12]-f[13]+f[14]+f[15]-f[16]-f[17]+f[18];
   if (!Kokkos::isfinite(rho) || !(rho>0.0)) return false;
   m={rho,mx/rho,my/rho,mz/rho};
   return Kokkos::isfinite(m.ux) && Kokkos::isfinite(m.uy) && Kokkos::isfinite(m.uz);
@@ -167,11 +168,21 @@ KOKKOS_INLINE_FUNCTION double smagorinsky_tau(const Stencil& s, const double* fi
   return 0.5*(tau0+Kokkos::sqrt(tau0*tau0+36.0/Kokkos::sqrt(2.0)*cs2*norm/m.rho));
 }
 
-KOKKOS_INLINE_FUNCTION void bgk_relax(const Stencil& s,double* fi,
+KOKKOS_INLINE_FUNCTION void bgk_relax(const Stencil&,double* fi,
                                      const Macros& m,double omega) {
-  for(int q=0;q<Q;++q) {
-    const double eq=feq(s,q,m.rho,m.ux,m.uy,m.uz);
-    fi[q]=fi[q]-omega*(fi[q]-eq);
+  const double speed_term=1.5*(m.ux*m.ux+m.uy*m.uy+m.uz*m.uz);
+  const double projection[9]={m.ux,m.uy,m.uz,m.ux+m.uy,m.ux-m.uy,
+                              m.ux+m.uz,m.ux-m.uz,m.uy+m.uz,m.uy-m.uz};
+  const double rest=(1.0/3.0)*m.rho*(1.0-speed_term);
+  fi[0]-=omega*(fi[0]-rest);
+  for (int pair=0;pair<9;++pair) {
+    const int q=2*pair+1;
+    const double cu=projection[pair], linear=3.0*cu, quadratic=4.5*cu*cu;
+    const double w=(pair<3 ? 1.0/18.0 : 1.0/36.0)*m.rho;
+    const double plus=w*(1.0+linear+quadratic-speed_term);
+    const double minus=w*(1.0-linear+quadratic-speed_term);
+    fi[q]-=omega*(fi[q]-plus);
+    fi[q+1]-=omega*(fi[q+1]-minus);
   }
 }
 
