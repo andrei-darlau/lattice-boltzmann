@@ -37,7 +37,9 @@ def main():
         parser.error('output directory must be empty; choose a fresh --output-dir')
 
     builds = {}
-    for name in ('serial', 'openmp', 'cuda', 'cuda-openmp'):
+    names = ('serial', 'openmp', 'cuda', 'cuda-openmp')
+    print('Stage 1/3: build', flush=True)
+    for index, name in enumerate(names, 1):
         build = args.build_dir / name
         configure = ['cmake', '-S', str(ROOT / name), '-B', str(build),
                      '-DCMAKE_BUILD_TYPE=Debug', '-DCMAKE_CXX_FLAGS=-march=znver4',
@@ -52,19 +54,54 @@ def main():
         log_path = args.output_dir / f'build-{name}.log'
         with log_path.open('w') as log:
             try:
+                print(f'  [{index}/4] {name}: configuring (log: {log_path})', flush=True)
                 subprocess.run(configure, stdout=log, stderr=subprocess.STDOUT, check=True)
+                print(f'  [{index}/4] {name}: compiling', flush=True)
                 subprocess.run(['cmake', '--build', str(build), '--parallel', str(args.jobs)],
                                stdout=log, stderr=subprocess.STDOUT, check=True)
                 builds[name] = build / {'serial': 'lbm_3d', 'openmp': 'lbm_3d_openmp',
                                         'cuda': 'lbm_kokkos', 'cuda-openmp': 'lbm_cuda_openmp'}[name]
+                print(f'  [{index}/4] {name}: built', flush=True)
             except (subprocess.CalledProcessError, OSError) as exc:
                 builds[name] = None
                 print(f'{name} build failed: {exc}; see {log_path}', file=sys.stderr, flush=True)
+
+    print('Stage 2/3: one-step smoke runs', flush=True)
+    smoke_failed = False
+    for index, name in enumerate(names, 1):
+        if builds[name] is None:
+            print(f'  [{index}/4] {name}: skipped (build failed)', flush=True)
+            smoke_failed = True
+            continue
+        print(f'  [{index}/4] {name}: running', flush=True)
+        env = os.environ.copy()
+        env.update(OMP_NUM_THREADS='1', OMP_DYNAMIC='FALSE', OMP_PROC_BIND='FALSE')
+        log_path = args.output_dir / f'smoke-{name}.log'
+        with tempfile.TemporaryDirectory(prefix=f'smoke-{name}-', dir=args.output_dir) as output:
+            command = [str(builds[name]), '--nx', '28', '--ny', '28', '--nz', '64',
+                       '--steps', '1', '--every', '1', '--out', output]
+            if name == 'openmp':
+                command.append('--kokkos-num-threads=1')
+            with log_path.open('w') as log:
+                try:
+                    result = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT)
+                    failure = f'exit {result.returncode}' if result.returncode else ''
+                except OSError as exc:
+                    failure = str(exc)
+        if failure:
+            print(f'  [{index}/4] {name}: FAILED ({failure}, see {log_path})', flush=True)
+            smoke_failed = True
+        else:
+            print(f'  [{index}/4] {name}: passed', flush=True)
+    if smoke_failed:
+        print('Build or smoke run failed; benchmark stopped.', file=sys.stderr, flush=True)
+        return 1
 
     cases = [('serial', 'serial', None)] + [(f'openmp-{n}', 'openmp', n) for n in THREADS] + [
         ('hip', 'cuda', None), ('hip-openmp', 'cuda-openmp', args.gpu_threads)]
     results = []
     nx, ny, nz = args.grid
+    print('Stage 3/3: benchmark', flush=True)
     print(f'Grid {nx}x{ny}x{nz} | steps {args.steps} | snapshot interval {args.every} | 3 runs | -O0')
     print('Wall time includes initialization and snapshots; lower is better.', flush=True)
     for label, name, threads in cases:
@@ -76,6 +113,7 @@ def main():
         samples = []
         failure = ''
         for trial in range(1, 4):
+            print(f'{label:12} run {trial}/3: starting', flush=True)
             env = os.environ.copy()
             if threads is not None:
                 env.update(OMP_NUM_THREADS=str(threads), OMP_DYNAMIC='FALSE', OMP_PROC_BIND='FALSE')
@@ -97,7 +135,7 @@ def main():
                     failure = f'exit {result.returncode}, see {log_path.name}'
                     break
                 samples.append(elapsed)
-            print(f'{label:12} run {trial}: {elapsed:.3f} s', flush=True)
+            print(f'{label:12} run {trial}/3: {elapsed:.3f} s', flush=True)
         if failure:
             results.append((label, 'FAILED: ' + failure, '', '', '', ''))
             print(f'{label:12} FAILED: {failure}', flush=True)
