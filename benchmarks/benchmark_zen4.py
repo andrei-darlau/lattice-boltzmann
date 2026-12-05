@@ -126,13 +126,23 @@ def main():
                 start = time.perf_counter()
                 with log_path.open('w') as log:
                     try:
-                        result = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT)
+                        if name == 'openmp':
+                            with subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
+                                                  stderr=subprocess.STDOUT, text=True) as process:
+                                for line in process.stdout:
+                                    log.write(line)
+                                    log.flush()
+                                    print(line, end='', flush=True)
+                                returncode = process.wait()
+                        else:
+                            returncode = subprocess.run(command, env=env, stdout=log,
+                                                        stderr=subprocess.STDOUT).returncode
                     except OSError as exc:
                         failure = str(exc)
                         break
                 elapsed = time.perf_counter() - start
-                if result.returncode:
-                    failure = f'exit {result.returncode}, see {log_path.name}'
+                if returncode:
+                    failure = f'exit {returncode}, see {log_path.name}'
                     break
                 samples.append(elapsed)
             print(f'{label:12} run {trial}/3: {elapsed:.3f} s', flush=True)

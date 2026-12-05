@@ -632,6 +632,7 @@ class Solver {
       n_(static_cast<std::size_t>(cfg_.nx)*cfg_.ny*cfg_.nz),
       plane_forces_("plane_forces", static_cast<std::size_t>(cfg_.nz)) {
     configure_physics();
+    print_banner();
     allocate_state();
     configure_body_profile();
     configure_canopy();
@@ -646,13 +647,15 @@ class Solver {
     std::ofstream forces(force_path);
     if (!forces) throw std::runtime_error("Cannot write " + force_path.string());
     forces << "step,Fx,Fy,Fz,Cd\n" << std::setprecision(17);
-    print_banner();
+    std::cout << "Writing initial snapshot" << std::endl;
     Kokkos::Timer timer;
     double other_seconds=0;
     step_seconds_=0;
     write_vtk(0);
     other_seconds+=timer.seconds();
-    for (int t=1;t<=cfg_.steps;++t) {
+    Kokkos::Timer progress;
+    for (int completed=0; completed<cfg_.steps; ++completed) {
+      const int t=completed+1;
       timer.reset();
       time_step();   // ends with a host-side copy, which fences
       step_seconds_+=timer.seconds();
@@ -662,6 +665,10 @@ class Solver {
       if (t%cfg_.every==0 || t==cfg_.steps) {
         report(t);
         write_vtk(t);
+        progress.reset();
+      } else if (t==1 || progress.seconds()>=30.0) {
+        std::cout << "Completed step " << t << '/' << cfg_.steps << std::endl;
+        progress.reset();
       }
       other_seconds+=timer.seconds();
     }
@@ -835,7 +842,7 @@ class Solver {
               << ", generic ogive body radius=" << radius_
               << ", U=" << cfg_.u_in << ", Re=" << cfg_.reynolds
               << ", nu=" << viscosity_ << ", tau=" << tau_
-              << ", Cs=" << cfg_.smagorinsky << "\n";
+              << ", Cs=" << cfg_.smagorinsky << std::endl;
   }
 
   void report(int t) const {
@@ -919,7 +926,7 @@ class Solver {
               static_cast<std::streamsize>(n_));
     out << "</AppendedData>\n</VTKFile>\n";
     if(!out) throw std::runtime_error("Error writing " + filename.string());
-    std::cout << "wrote " << filename.string() << '\n';
+    std::cout << "wrote " << filename.string() << std::endl;
   }
 
   void write_vtk(int t) const {
