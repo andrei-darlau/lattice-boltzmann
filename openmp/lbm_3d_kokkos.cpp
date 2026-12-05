@@ -34,9 +34,8 @@
 //  * Device-callable code uses KOKKOS_INLINE_FUNCTION / KOKKOS_FUNCTION, Kokkos
 //    math (Kokkos::sqrt, ...), no exceptions, no std containers, no static
 //    arrays: lattice constants travel inside the `Lattice` struct.
-//  * Population indexing is plane(xy, q). The default View layout gives a
-//    cell-major (AoS) layout on host backends and a coalescing-friendly layout
-//    on GPU-like backends, with no change to the kernels.
+//  * Population indexing is plane(xy, q). The AVX path uses direction-major
+//    storage so four adjacent cells can be loaded and stored together.
 //  * Each plane is initialised by a parallel kernel in the same decomposition
 //    that later processes it (first-touch placement on NUMA hosts).
 //  * Reductions use custom value types (Force3, Stats) with a
@@ -45,7 +44,7 @@
 // PROFILING LAYOUT
 //   stream_collide_plane -> stream_pull_cell / bounce_back_cell (+ force
 //                           reduce), then compute_moments / smagorinsky_tau /
-//                           bgk_relax (collision)
+//                           lbm_kokkos::bgk_relax (collision)
 //   stream_plane_pre, collide_from_pre, inlet_bc_collide, outlet_bc_collide
 //                        -> the two boundary-adjacent planes (1 and nz-2)
 //   initialize_plane, scan_plane_stats, gather_plane_fields,
@@ -58,7 +57,7 @@
 // Run-time threads: --kokkos-num-threads=N (or OMP_NUM_THREADS). Kokkos
 // consumes any --kokkos-* option before this program parses its own.
 
-#include <Kokkos_Core.hpp>
+#include "../common/collision_bgk.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -76,6 +75,12 @@
 #include <utility>
 #include <vector>
 
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP) && \
+    !defined(KOKKOS_ENABLE_SYCL) && !defined(KOKKOS_ENABLE_OPENMPTARGET) && \
+    !defined(KOKKOS_ENABLE_OPENACC)
+#include "../common/collision_avx.hpp"
+#endif
+
 #if !defined(LBM_ALLOW_INLINE) && (defined(__GNUC__) || defined(__clang__)) && \
     !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP) &&            \
     !defined(KOKKOS_ENABLE_SYCL) && !defined(KOKKOS_ENABLE_OPENMPTARGET)
@@ -91,7 +96,12 @@ using Idx = std::int64_t;
 using ExecSpace = Kokkos::DefaultExecutionSpace;
 using MemSpace = ExecSpace::memory_space;
 using Policy = Kokkos::RangePolicy<ExecSpace, Kokkos::IndexType<Idx>>;
+#ifdef LBM_AVX_COLLISION
+using PopView = Kokkos::View<double**, Kokkos::LayoutLeft, MemSpace>; // (cell, q)
+const bool use_avx=__builtin_cpu_supports("avx");
+#else
 using PopView = Kokkos::View<double**, MemSpace>;      // (cell, q)
+#endif
 using MaskView = Kokkos::View<std::uint8_t*, MemSpace>; // 1 = solid
 using FloatView = Kokkos::View<float*, MemSpace>;
 
@@ -203,7 +213,6 @@ namespace lbm {
 
 struct Lattice {
   int cx[Q], cy[Q], cz[Q], opp[Q];
-  double w[Q];
 };
 
 Lattice make_lattice() {
@@ -214,7 +223,6 @@ Lattice make_lattice() {
   Lattice L{};
   for (int q=0;q<Q;++q) {
     L.cx[q]=cx[q]; L.cy[q]=cy[q]; L.cz[q]=cz[q]; L.opp[q]=opp[q];
-    L.w[q] = q==0 ? 1.0/3.0 : (q<=6 ? 1.0/18.0 : 1.0/36.0);
   }
   return L;
 }
@@ -244,13 +252,6 @@ KOKKOS_INLINE_FUNCTION Idx cell_index(int x,int y,int z,int nx,int ny) {
 // ---------------------------------------------------------------------------
 
 // Equilibrium distribution (second-order Maxwellian expansion).
-KOKKOS_INLINE_FUNCTION double feq(const Lattice& L, int q,
-                                  double rho, double ux, double uy, double uz) {
-  const double cu = L.cx[q]*ux + L.cy[q]*uy + L.cz[q]*uz;
-  const double uu = ux*ux + uy*uy + uz*uz;
-  return L.w[q]*rho*(1.0 + 3.0*cu + 4.5*cu*cu - 1.5*uu);
-}
-
 KOKKOS_INLINE_FUNCTION void load_cell(const PopView& f, Idx i, double* fl) {
   for (int q=0;q<Q;++q) fl[q]=f(i,q);
 }
@@ -273,9 +274,11 @@ KOKKOS_FUNCTION LBM_NOINLINE Macros compute_moments(const Lattice&, const double
 // momentum-flux norm. Experimental; not a verified turbulence model.
 KOKKOS_FUNCTION LBM_NOINLINE double smagorinsky_tau(const Lattice& L, const double* fi,
                                                     const Macros& m, double tau0, double cs) {
+  double eq[Q];
+  lbm_kokkos::equilibria(eq,m.rho,m.ux,m.uy,m.uz);
   double pxx=0,pyy=0,pzz=0,pxy=0,pxz=0,pyz=0;
   for (int q=0;q<Q;++q) {
-    const double neq=fi[q]-feq(L,q,m.rho,m.ux,m.uy,m.uz);
+    const double neq=fi[q]-eq[q];
     pxx+=L.cx[q]*L.cx[q]*neq; pyy+=L.cy[q]*L.cy[q]*neq;
     pzz+=L.cz[q]*L.cz[q]*neq; pxy+=L.cx[q]*L.cy[q]*neq;
     pxz+=L.cx[q]*L.cz[q]*neq; pyz+=L.cy[q]*L.cz[q]*neq;
@@ -286,31 +289,12 @@ KOKKOS_FUNCTION LBM_NOINLINE double smagorinsky_tau(const Lattice& L, const doub
   return 0.5*(tau0+Kokkos::sqrt(tau0*tau0+36.0/Kokkos::sqrt(2.0)*cs2*norm/m.rho));
 }
 
-// Single-relaxation-time (BGK) collision for one cell.
-KOKKOS_FUNCTION LBM_NOINLINE void bgk_relax(const Lattice&, double* fi,
-                                            const Macros& m, double omega) {
-  const double speed_term=1.5*(m.ux*m.ux+m.uy*m.uy+m.uz*m.uz);
-  const double projection[9]={m.ux,m.uy,m.uz,m.ux+m.uy,m.ux-m.uy,
-                              m.ux+m.uz,m.ux-m.uz,m.uy+m.uz,m.uy-m.uz};
-  const double rest=(1.0/3.0)*m.rho*(1.0-speed_term);
-  fi[0]-=omega*(fi[0]-rest);
-  for (int pair=0;pair<9;++pair) {
-    const int q=2*pair+1;
-    const double cu=projection[pair], linear=3.0*cu, quadratic=4.5*cu*cu;
-    const double w=(pair<3 ? 1.0/18.0 : 1.0/36.0)*m.rho;
-    const double plus=w*(1.0+linear+quadratic-speed_term);
-    const double minus=w*(1.0-linear+quadratic-speed_term);
-    fi[q]-=omega*(fi[q]-plus);
-    fi[q+1]-=omega*(fi[q+1]-minus);
-  }
-}
-
 // Moments -> (optional LES tau) -> BGK relaxation for one cell.
 KOKKOS_INLINE_FUNCTION void collide_cell(const Params& P, const Lattice& L, double* fl) {
   const Macros m=compute_moments(L,fl);
   double local_tau=P.tau;
   if (P.smagorinsky>0) local_tau=smagorinsky_tau(L,fl,m,P.tau,P.smagorinsky);
-  bgk_relax(L,fl,m,1.0/local_tau);
+  lbm_kokkos::bgk_relax(fl,m.rho,m.ux,m.uy,m.uz,1.0/local_tau);
 }
 
 // Periodic wrap for a neighbour coordinate that is at most one cell outside
@@ -464,13 +448,74 @@ Idx voxelize_geometry(const State& s, const RevolvedProfile& profile,
 // Uniform-flow equilibrium initial condition for one plane. Called once per
 // plane so each plane is first-touched by the threads that later process it.
 void initialize_plane(const State& s, const PopView& plane) {
-  const State S=s;
+  double initial[Q];
+  lbm_kokkos::equilibria(initial,1.0,0.0,0.0,s.p.u_in);
   const PopView PL=plane;
-  Kokkos::parallel_for("initialize_plane", Policy(0,S.p.plane),
+  Kokkos::parallel_for("initialize_plane", Policy(0,s.p.plane),
     KOKKOS_LAMBDA(const Idx p) {
-      for (int q=0;q<Q;++q) PL(p,q)=feq(S.L,q,1.0,0.0,0.0,S.p.u_in);
+      for (int q=0;q<Q;++q) PL(p,q)=initial[q];
     });
 }
+
+#ifdef LBM_AVX_COLLISION
+// Stream four adjacent cells directly into SIMD registers on fluid-only
+// stencils. Gather the lanes individually for directions crossing the X
+// boundary. Stencils touching solids use the scalar bounce-back path.
+__attribute__((target("avx")))
+void stream_collide_row_avx(const State& s, const PopView& fm, const PopView& fc,
+                            const PopView& fp, const PopView& out, int z, int y,
+                            Force3& acc) {
+  const int nx=s.p.nx;
+  const Idx row=static_cast<Idx>(y)*nx;
+  const auto* solid=s.solid.data();
+  const double* populations[Q];
+  const std::uint8_t* masks[Q];
+  const auto pitch=fc.stride_1();
+  for (int q=0;q<Q;++q) {
+    const int dz=s.L.cz[q];
+    const Idx source_row=static_cast<Idx>(wrap_index(y-s.L.cy[q],s.p.ny))*nx;
+    const auto& src=dz>0 ? fm : (dz<0 ? fp : fc);
+    populations[q]=src.data()+q*pitch+source_row;
+    masks[q]=solid+static_cast<Idx>(z-dz)*s.p.plane+source_row;
+  }
+  double* dest=out.data()+row;
+  const double omega=1.0/s.p.tau;
+  for (int x=0;x<nx;) {
+    if (nx-x>=4) {
+      __m256d f[Q];
+      int q=0;
+      for (;q<Q;++q) {
+        const int sx=x-s.L.cx[q];
+        if (sx>=0 && nx-sx>=4) {
+          std::uint32_t blocked;
+          std::memcpy(&blocked,masks[q]+sx,sizeof(blocked));
+          if (blocked) break;
+          f[q]=_mm256_loadu_pd(populations[q]+sx);
+        } else {
+          const int a=wrap_index(sx,nx), b=wrap_index(sx+1,nx);
+          const int c=wrap_index(sx+2,nx), d=wrap_index(sx+3,nx);
+          const auto* mask=masks[q];
+          if (mask[a] || mask[b] || mask[c] || mask[d]) break;
+          const auto* values=populations[q];
+          f[q]=_mm256_setr_pd(values[a],values[b],values[c],values[d]);
+        }
+      }
+      if (q==Q && lbm_simd::relax_four(f,dest+x,pitch,omega,s.p.tau,s.p.smagorinsky,
+                                     s.L.cx,s.L.cy,s.L.cz)) {
+        x+=4;
+        continue;
+      }
+    }
+    const Idx p=row+x;
+    double fl[Q];
+    if (stream_cell(s,fm,fc,fp,p,z,fl,acc)) {
+      collide_cell(s.p,s.L,fl);
+      store_cell(out,p,fl);
+    }
+    ++x;
+  }
+}
+#endif
 
 // Fused stream + collide for every fluid cell of plane z. Reads the old
 // planes fm (z-1), fc (z), fp (z+1); writes the new plane z to `out`; reduces
@@ -480,6 +525,15 @@ void stream_collide_plane(const State& s, const PopView& fm, const PopView& fc,
                           const ForceView& plane_forces) {
   const State S=s;
   const PopView FM=fm, FC=fc, FP=fp, OUT=out;
+#ifdef LBM_AVX_COLLISION
+  if (use_avx) {
+    Kokkos::parallel_reduce("stream_collide_plane_avx", Policy(0,S.p.ny),
+      [=](const Idx y, Force3& acc) {
+        stream_collide_row_avx(S,FM,FC,FP,OUT,z,static_cast<int>(y),acc);
+      }, Kokkos::Sum<Force3,MemSpace>(Kokkos::subview(plane_forces,z)));
+    return;
+  }
+#endif
   Kokkos::parallel_reduce("stream_collide_plane", Policy(0,S.p.plane),
     KOKKOS_LAMBDA(const Idx p, Force3& acc) {
       double fl[Q];
@@ -529,8 +583,10 @@ void inlet_bc_collide(const State& s, const PopView& pre, const PopView& out) {
       double fa[Q], fb[Q];
       load_cell(PRE,p,fa);
       const Macros a=compute_moments(S.L,fa);
-      for (int q=0;q<Q;++q)
-        fb[q]=feq(S.L,q,a.rho,0,0,S.p.u_in)+fa[q]-feq(S.L,q,a.rho,a.ux,a.uy,a.uz);
+      double imposed[Q], adjacent[Q];
+      lbm_kokkos::equilibria(imposed,a.rho,0.0,0.0,S.p.u_in);
+      lbm_kokkos::equilibria(adjacent,a.rho,a.ux,a.uy,a.uz);
+      for (int q=0;q<Q;++q) fb[q]=imposed[q]+fa[q]-adjacent[q];
       if (!S.solid(p)) collide_cell(S.p,S.L,fb);
       store_cell(OUT,p,fb);
     });
@@ -547,8 +603,10 @@ void outlet_bc_collide(const State& s, const PopView& pre, const PopView& out) {
       double fa[Q], fb[Q];
       load_cell(PRE,p,fa);
       const Macros b=compute_moments(S.L,fa);
-      for (int q=0;q<Q;++q)
-        fb[q]=feq(S.L,q,1.0,b.ux,b.uy,b.uz)+fa[q]-feq(S.L,q,b.rho,b.ux,b.uy,b.uz);
+      double imposed[Q], adjacent[Q];
+      lbm_kokkos::equilibria(imposed,1.0,b.ux,b.uy,b.uz);
+      lbm_kokkos::equilibria(adjacent,b.rho,b.ux,b.uy,b.uz);
+      for (int q=0;q<Q;++q) fb[q]=imposed[q]+fa[q]-adjacent[q];
       if (!S.solid(base+p)) collide_cell(S.p,S.L,fb);
       store_cell(OUT,p,fb);
     });
@@ -843,6 +901,10 @@ class Solver {
               << ", U=" << cfg_.u_in << ", Re=" << cfg_.reynolds
               << ", nu=" << viscosity_ << ", tau=" << tau_
               << ", Cs=" << cfg_.smagorinsky << std::endl;
+#ifdef LBM_AVX_COLLISION
+    std::cout << "Interior collision kernel: " << (use_avx ? "AVX (4 doubles)" : "scalar")
+              << std::endl;
+#endif
   }
 
   void report(int t) const {

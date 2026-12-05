@@ -5,7 +5,7 @@
 // Population storage is direction-major (LayoutLeft, cell index contiguous).
 // Build with Kokkos 4.x or newer, with CUDA enabled for NVIDIA GPUs.
 
-#include <Kokkos_Core.hpp>
+#include "../common/collision_bgk.hpp"
 #include <Kokkos_MathematicalFunctions.hpp>
 #include <algorithm>
 #include <array>
@@ -40,17 +40,12 @@ constexpr int Q = 19;
 // Trivially copyable stencil: captured by value in device lambdas.
 struct Stencil {
   int cx[Q], cy[Q], cz[Q], opposite[Q];
-  double weight[Q];
 };
 constexpr Stencil lattice = {
     {0, 1,-1, 0, 0, 0, 0, 1,-1, 1,-1, 1,-1, 1,-1, 0, 0, 0, 0},
     {0, 0, 0, 1,-1, 0, 0, 1,-1,-1, 1, 0, 0, 0, 0, 1,-1, 1,-1},
     {0, 0, 0, 0, 0, 1,-1, 0, 0, 0, 0, 1,-1,-1, 1, 1,-1,-1, 1},
-    {0, 2,1, 4,3, 6,5, 8,7, 10,9, 12,11, 14,13, 16,15, 18,17},
-    {1.0/3.0,
-     1.0/18.0,1.0/18.0,1.0/18.0,1.0/18.0,1.0/18.0,1.0/18.0,
-     1.0/36.0,1.0/36.0,1.0/36.0,1.0/36.0,1.0/36.0,1.0/36.0,
-     1.0/36.0,1.0/36.0,1.0/36.0,1.0/36.0,1.0/36.0,1.0/36.0}
+    {0, 2,1, 4,3, 6,5, 8,7, 10,9, 12,11, 14,13, 16,15, 18,17}
 };
 using Exec = Kokkos::DefaultExecutionSpace;
 using Memory = Exec::memory_space;
@@ -127,13 +122,6 @@ KOKKOS_INLINE_FUNCTION std::size_t idx(int x,int y,int z,int nx,int ny) {
 // ---------------------------------------------------------------------------
 
 // Device-callable numerical primitives; the per-cell formulas are unchanged.
-KOKKOS_INLINE_FUNCTION double feq(const Stencil& s, int q, double rho,
-                                  double ux, double uy, double uz) {
-  const double cu=s.cx[q]*ux+s.cy[q]*uy+s.cz[q]*uz;
-  const double uu=ux*ux+uy*uy+uz*uz;
-  return s.weight[q]*rho*(1.0+3.0*cu+4.5*cu*cu-1.5*uu);
-}
-
 KOKKOS_INLINE_FUNCTION bool compute_moments(const Stencil&, const double* f,
                                           Macros& m) {
   const double rho=f[0]+f[1]+f[2]+f[3]+f[4]+f[5]+f[6]+f[7]+f[8]+f[9]
@@ -155,9 +143,11 @@ KOKKOS_INLINE_FUNCTION bool read_moments(const Stencil& s, const Populations& f,
 
 KOKKOS_INLINE_FUNCTION double smagorinsky_tau(const Stencil& s, const double* fi,
                                              const Macros& m,double tau0,double cs) {
+  double eq[Q];
+  lbm_kokkos::equilibria(eq,m.rho,m.ux,m.uy,m.uz);
   double pxx=0,pyy=0,pzz=0,pxy=0,pxz=0,pyz=0;
   for(int q=0;q<Q;++q) {
-    const double neq=fi[q]-feq(s,q,m.rho,m.ux,m.uy,m.uz);
+    const double neq=fi[q]-eq[q];
     pxx+=s.cx[q]*s.cx[q]*neq; pyy+=s.cy[q]*s.cy[q]*neq;
     pzz+=s.cz[q]*s.cz[q]*neq; pxy+=s.cx[q]*s.cy[q]*neq;
     pxz+=s.cx[q]*s.cz[q]*neq; pyz+=s.cy[q]*s.cz[q]*neq;
@@ -166,24 +156,6 @@ KOKKOS_INLINE_FUNCTION double smagorinsky_tau(const Stencil& s, const double* fi
                                 2*(pxy*pxy+pxz*pxz+pyz*pyz));
   const double cs2=cs*cs;
   return 0.5*(tau0+Kokkos::sqrt(tau0*tau0+36.0/Kokkos::sqrt(2.0)*cs2*norm/m.rho));
-}
-
-KOKKOS_INLINE_FUNCTION void bgk_relax(const Stencil&,double* fi,
-                                     const Macros& m,double omega) {
-  const double speed_term=1.5*(m.ux*m.ux+m.uy*m.uy+m.uz*m.uz);
-  const double projection[9]={m.ux,m.uy,m.uz,m.ux+m.uy,m.ux-m.uy,
-                              m.ux+m.uz,m.ux-m.uz,m.uy+m.uz,m.uy-m.uz};
-  const double rest=(1.0/3.0)*m.rho*(1.0-speed_term);
-  fi[0]-=omega*(fi[0]-rest);
-  for (int pair=0;pair<9;++pair) {
-    const int q=2*pair+1;
-    const double cu=projection[pair], linear=3.0*cu, quadratic=4.5*cu*cu;
-    const double w=(pair<3 ? 1.0/18.0 : 1.0/36.0)*m.rho;
-    const double plus=w*(1.0+linear+quadratic-speed_term);
-    const double minus=w*(1.0-linear+quadratic-speed_term);
-    fi[q]-=omega*(fi[q]-plus);
-    fi[q+1]-=omega*(fi[q+1]-minus);
-  }
 }
 
 // Translate a flattened index into Cartesian coordinates.
@@ -385,12 +357,12 @@ class Solver {
   // NVCC requires the enclosing methods of extended device lambdas to be public.
   // Initial values for all cells in both buffers, including solid cells.
   void initialize_populations() {
-    const auto f=f_, next=next_; const auto s=lattice;
-    const double u=cfg_.u_in;
+    const auto f=f_, next=next_;
+    double initial[Q];
+    lbm_kokkos::equilibria(initial,1.0,0.0,0.0,cfg_.u_in);
     Kokkos::parallel_for("LBM::initialize",Policy(0,n_),KOKKOS_LAMBDA(Index i) {
       for(int q=0;q<Q;++q) {
-        const double v=feq(s,q,1.0,0.0,0.0,u);
-        f(i,q)=v; next(i,q)=v;
+        f(i,q)=initial[q]; next(i,q)=initial[q];
       }
     });
     Exec().fence("LBM initialization complete");
@@ -409,7 +381,7 @@ class Solver {
   // Each work item owns one lattice cell, so in-place collision is safe.
   void collide() {
     const auto f=f_; const auto mask=solid_device_; const auto s=lattice;
-    const double tau=tau_, cs=cfg_.smagorinsky;
+    const double tau=tau_, cs=cfg_.smagorinsky, omega=1.0/tau_;
     Index invalid=0;
     Kokkos::parallel_reduce("LBM::collision",Policy(0,n_),
       KOKKOS_LAMBDA(Index i,Index& bad) {
@@ -420,7 +392,7 @@ class Solver {
         if(!compute_moments(s,fi,m)) { ++bad; return; }
         const double local_tau=(cs>0.0)?smagorinsky_tau(s,fi,m,tau,cs):tau;
         if(!Kokkos::isfinite(local_tau) || !(local_tau>0.0)) { ++bad; return; }
-        bgk_relax(s,fi,m,1.0/local_tau);
+        lbm_kokkos::bgk_relax(fi,m.rho,m.ux,m.uy,m.uz,cs>0.0 ? 1.0/local_tau : omega);
         for(int q=0;q<Q;++q) f(i,q)=fi[q];
       },Kokkos::Sum<Index>(invalid));
     if(invalid) throw std::runtime_error("Invalid density, velocity or tau during collision");
@@ -474,10 +446,11 @@ class Solver {
         const Index adj=inlet?xy+plane:xy+(nz-2)*plane;
         Macros a;
         if(!read_moments(s,next,adj,a)) { ++bad; return; }
-        for(int q=0;q<Q;++q) {
-          const double eq=inlet?feq(s,q,a.rho,0,0,u):feq(s,q,1.0,a.ux,a.uy,a.uz);
-          next(dest,q)=eq+next(adj,q)-feq(s,q,a.rho,a.ux,a.uy,a.uz);
-        }
+        double imposed[Q], adjacent[Q];
+        if (inlet) lbm_kokkos::equilibria(imposed,a.rho,0.0,0.0,u);
+        else lbm_kokkos::equilibria(imposed,1.0,a.ux,a.uy,a.uz);
+        lbm_kokkos::equilibria(adjacent,a.rho,a.ux,a.uy,a.uz);
+        for(int q=0;q<Q;++q) next(dest,q)=imposed[q]+next(adj,q)-adjacent[q];
       },Kokkos::Sum<Index>(invalid));
     if(invalid) throw std::runtime_error("Invalid density or velocity at open boundary");
   }
