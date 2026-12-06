@@ -32,6 +32,7 @@ struct Config {
   int nx = 288, ny = 288, nz = 672;
   int steps = 500, every = 250;
   int force_every = 10;
+  int progress_every = 0;
   double u_in = 0.045;
   double reynolds = 35.0; // nominal Re using full maximum body diameter
   double smagorinsky = 0.0; // experimental eddy-viscosity option, off by default
@@ -45,7 +46,7 @@ void usage(const char* name) {
   std::cout << "Usage: " << name << " [--nx N] [--ny N] [--nz N]"
                " [--steps N] [--every N] [--u U] [--re RE]"
                " [--smagorinsky CS] [--canopy 0|1] [--canopy-gap G]"
-               " [--canopy-radius R] [--force-every N] [--out DIRECTORY]\n"
+               " [--canopy-radius R] [--force-every N] [--progress-every N] [--out DIRECTORY]\n"
                "Canopy defaults to 0; gap and radius are in body radii (defaults 4.0 and 1.6); "
                "force output defaults to every 10 steps.\n"
                "Serial D3Q19 LBM around a GENERIC ogive/cylinder/boattail solid, +Z flow.\n";
@@ -63,6 +64,7 @@ Config parse_args(int argc, char** argv) {
     else if (a=="--steps") c.steps=std::stoi(v);
     else if (a=="--every") c.every=std::stoi(v);
     else if (a=="--force-every") c.force_every=std::stoi(v);
+    else if (a=="--progress-every" || a=="--progress_every") c.progress_every=std::stoi(v);
     else if (a=="--canopy") {
       if (v!="0" && v!="1") throw std::invalid_argument("Require --canopy 0 or 1");
       c.canopy=(v=="1");
@@ -77,6 +79,7 @@ Config parse_args(int argc, char** argv) {
   }
   if (c.nx<28 || c.ny<28 || c.nz<64 || c.steps<1 || c.every<1)
     throw std::invalid_argument("Grid must be at least 28x28x64; steps/every >= 1");
+  if (c.progress_every<0) throw std::invalid_argument("Require progress-every >= 0");
   if (c.force_every<1 || !std::isfinite(c.canopy_gap) || c.canopy_gap<0 ||
       !std::isfinite(c.canopy_radius) || c.canopy_radius<=0)
     throw std::invalid_argument("Require force-every >= 1, finite canopy-gap >= 0 and canopy-radius > 0");
@@ -274,6 +277,8 @@ class Solver {
       if (t>cfg_.steps*3LL/4) { cd_sum_+=cd(); ++cd_count_; }
       if (t%cfg_.force_every==0 || t==cfg_.steps)
         forces << t << ',' << fx_ << ',' << fy_ << ',' << fz_ << ',' << cd() << '\n';
+      if (cfg_.progress_every>0 && t%cfg_.progress_every==0)
+        std::cout << "Done " << t << " steps" << std::endl;
       if (t%cfg_.every==0 || t==cfg_.steps) {
         report(t);
         write_vtk(t);

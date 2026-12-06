@@ -18,6 +18,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--steps', type=int, default=1000)
     parser.add_argument('--every', type=int, default=500)
+    parser.add_argument('--progress-every', '--progress_every', type=int, default=100,
+                        help='print progress every N steps, 0 disables progress')
     parser.add_argument('--grid', type=int, nargs=3, metavar=('NX', 'NY', 'NZ'),
                         default=(288, 288, 672))
     parser.add_argument('--hip-cxx', default='hipcc', help='ROCm HIP C++ compiler')
@@ -28,7 +30,7 @@ def main():
     parser.add_argument('--build-dir', type=Path, default=ROOT / 'build' / 'benchmark-zen4')
     parser.add_argument('--output-dir', type=Path, default=ROOT / 'build' / 'benchmark-zen4-results')
     args = parser.parse_args()
-    if args.steps < 1 or args.every < 1 or args.jobs < 1 or args.gpu_threads < 1 or any(n < m for n, m in zip(args.grid, (28, 28, 64))):
+    if args.progress_every < 0 or args.steps < 1 or args.every < 1 or args.jobs < 1 or args.gpu_threads < 1 or any(n < m for n, m in zip(args.grid, (28, 28, 64))):
         parser.error('steps, every and jobs must be positive; grid must be at least 28 28 64')
     args.build_dir = args.build_dir.resolve()
     args.output_dir = args.output_dir.resolve()
@@ -119,24 +121,21 @@ def main():
                 env.update(OMP_NUM_THREADS=str(threads), OMP_DYNAMIC='FALSE', OMP_PROC_BIND='FALSE')
             with tempfile.TemporaryDirectory(prefix=f'{label}-{trial}-', dir=args.output_dir) as output:
                 command = [str(executable), '--nx', str(nx), '--ny', str(ny), '--nz', str(nz),
-                           '--steps', str(args.steps), '--every', str(args.every), '--out', output]
+                           '--steps', str(args.steps), '--every', str(args.every),
+                           '--progress-every', str(args.progress_every), '--out', output]
                 if name == 'openmp':
                     command.append(f'--kokkos-num-threads={threads}')
                 log_path = args.output_dir / f'{label}-{trial}.log'
                 start = time.perf_counter()
                 with log_path.open('w') as log:
                     try:
-                        if name == 'openmp':
-                            with subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
-                                                  stderr=subprocess.STDOUT, text=True) as process:
-                                for line in process.stdout:
-                                    log.write(line)
-                                    log.flush()
-                                    print(line, end='', flush=True)
-                                returncode = process.wait()
-                        else:
-                            returncode = subprocess.run(command, env=env, stdout=log,
-                                                        stderr=subprocess.STDOUT).returncode
+                        with subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
+                                              stderr=subprocess.STDOUT, text=True) as process:
+                            for line in process.stdout:
+                                log.write(line)
+                                log.flush()
+                                print(line, end='', flush=True)
+                            returncode = process.wait()
                     except OSError as exc:
                         failure = str(exc)
                         break

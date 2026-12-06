@@ -104,6 +104,7 @@ All simulation quantities are expressed in lattice units.
 | `--re` | 35 | Nominal Reynolds number |
 | `--smagorinsky` | 0 | Experimental sub-grid coefficient |
 | `--force-every` | 10 | Force output interval |
+| `--progress-every` | 0 | Progress print interval in steps, 0 disables it |
 | `--canopy` | 0 | Enable optional canopy geometry (0 or 1) |
 | `--canopy-gap` | 4.0 | Canopy gap in body radii |
 | `--canopy-radius` | 1.6 | Canopy radius in body radii |
