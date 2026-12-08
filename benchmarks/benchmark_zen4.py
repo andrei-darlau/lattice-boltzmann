@@ -39,14 +39,14 @@ def main():
         parser.error('output directory must be empty; choose a fresh --output-dir')
 
     builds = {}
-    names = ('serial', 'openmp', 'cuda', 'cuda-openmp')
+    names = ('serial', 'openmp', 'kokkos', 'kokkos-openmp')
     print('Stage 1/3: build', flush=True)
     for index, name in enumerate(names, 1):
         build = args.build_dir / name
         configure = ['cmake', '-S', str(ROOT / name), '-B', str(build),
                      '-DCMAKE_BUILD_TYPE=Debug', '-DCMAKE_CXX_FLAGS=-march=znver4',
                      '-DCMAKE_CXX_FLAGS_DEBUG=-O0 -g']
-        if name in ('cuda', 'cuda-openmp'):
+        if name in ('kokkos', 'kokkos-openmp'):
             configure += ['-DLBM_USE_HIP=ON', '-DKokkos_ARCH_AMD_GFX1103=ON',
                           f'-DCMAKE_CXX_COMPILER={args.hip_cxx}']
         if name == 'openmp':
@@ -62,7 +62,7 @@ def main():
                 subprocess.run(['cmake', '--build', str(build), '--parallel', str(args.jobs)],
                                stdout=log, stderr=subprocess.STDOUT, check=True)
                 builds[name] = build / {'serial': 'lbm_3d', 'openmp': 'lbm_3d_openmp',
-                                        'cuda': 'lbm_kokkos', 'cuda-openmp': 'lbm_cuda_openmp'}[name]
+                                        'kokkos': 'lbm_kokkos', 'kokkos-openmp': 'lbm_cuda_openmp'}[name]
                 print(f'  [{index}/4] {name}: built', flush=True)
             except (subprocess.CalledProcessError, OSError) as exc:
                 builds[name] = None
@@ -100,7 +100,7 @@ def main():
         return 1
 
     cases = [('serial', 'serial', None)] + [(f'openmp-{n}', 'openmp', n) for n in THREADS] + [
-        ('hip', 'cuda', None), ('hip-openmp', 'cuda-openmp', args.gpu_threads)]
+        ('hip', 'kokkos', None), ('hip-openmp', 'kokkos-openmp', args.gpu_threads)]
     results = []
     nx, ny, nz = args.grid
     print('Stage 3/3: benchmark', flush=True)

@@ -11,8 +11,9 @@ A standalone Kokkos Hello World example is also included.
 |---|---|---|
 | `serial/` | Single-threaded C++ implementation | `lbm_3d` |
 | `openmp/` | Kokkos/OpenMP CPU implementation | `lbm_3d_openmp` |
-| `cuda/` | Kokkos/CUDA GPU implementation | `lbm_kokkos` |
-| `cuda-openmp/` | Hybrid CUDA and OpenMP implementation | `lbm_cuda_openmp` |
+| `cuda/` | Native CUDA GPU implementation | `lbm_cuda` |
+| `kokkos/` | Kokkos/CUDA GPU implementation | `lbm_kokkos` |
+| `kokkos-openmp/` | Hybrid CUDA and OpenMP implementation | `lbm_cuda_openmp` |
 | `hello_world/` | Minimal Kokkos example | `HelloKokkos` |
 
 ## Build
@@ -43,11 +44,18 @@ cmake -S openmp -B build-openmp -DCMAKE_BUILD_TYPE=Release &&
 cmake --build build-openmp --parallel
 ```
 
-### CUDA
+### Native CUDA (H100)
+
+```sh
+cmake -S cuda -B build-cuda-native -DCMAKE_CUDA_ARCHITECTURES=90 &&
+cmake --build build-cuda-native --parallel
+```
+
+### Kokkos CUDA
 
 ```sh
 env NVCC_WRAPPER_DEFAULT_COMPILER=/usr/bin/g++-15 \
-  cmake -S cuda -B build-cuda \
+  cmake -S kokkos -B build-cuda \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_CXX_COMPILER=/usr/bin/g++-15 \
     -DKokkos_ARCH_AMPERE86=ON &&
@@ -60,11 +68,11 @@ uses GCC 15 as the CUDA host compiler. Adjust the architecture and compiler
 paths for the target GPU and installed toolkit. Use a fresh build directory
 when changing compilers. Kokkos 4.7.03 is fetched with CUDA enabled.
 
-### CUDA + OpenMP
+### Kokkos CUDA + OpenMP
 
 ```sh
 env NVCC_WRAPPER_DEFAULT_COMPILER=/usr/bin/g++-15 \
-  cmake -S cuda-openmp -B build-cuda-openmp \
+  cmake -S kokkos-openmp -B build-cuda-openmp \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_CXX_COMPILER=/path/to/kokkos/bin/nvcc_wrapper \
     -DCMAKE_PREFIX_PATH=/path/to/kokkos/install &&
