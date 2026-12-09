@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -236,9 +237,14 @@ class Solver {
               << ", nu=" << viscosity_ << ", tau=" << tau_
               << ", Cs=" << cfg_.smagorinsky << "\n";
     write_vtk(0);
-    for (int t=1;t<=cfg_.steps;++t) {
+    using Clock=std::chrono::steady_clock;
+    Clock::duration solver_time{};
+    for (int completed=0;completed<cfg_.steps;++completed) {
+      const int t=completed+1;
+      const auto start=Clock::now();
       stream();
       set_open_boundaries();
+      solver_time+=Clock::now()-start;
       if (t>cfg_.steps*3LL/4) { cd_sum_+=cd(); ++cd_count_; }
       if (t%cfg_.force_every==0 || t==cfg_.steps)
         forces << t << ',' << fx_ << ',' << fy_ << ',' << fz_ << ',' << cd() << '\n';
@@ -252,6 +258,8 @@ class Solver {
     if (!forces) throw std::runtime_error("Error writing " + force_path.string());
     std::cout << "Mean Cd over last 25% of steps: " << std::setprecision(10)
               << cd_sum_/cd_count_ << '\n';
+    std::cout << "Time stepping: " << std::setprecision(9)
+              << std::chrono::duration<double>(solver_time).count() << " s\n";
   }
  private:
   Config cfg_;

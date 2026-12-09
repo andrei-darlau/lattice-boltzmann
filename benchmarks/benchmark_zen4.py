@@ -23,7 +23,6 @@ CPU_THREADS = 16
 # it, so we run with HSA_OVERRIDE_GFX_VERSION=11.0.0 (device appears as
 # gfx1100) and compile the device code for gfx1100 to match.
 GPU_ARCH = 'AMD_GFX1100'
-GPU_ARCH_LABEL = 'gfx1100 (via HSA_OVERRIDE_GFX_VERSION=11.0.0; real chip gfx1103)'
 GPU_COMPUTE_UNITS = 12
 GPU_STREAM_PROCESSORS = 768
 HSA_OVERRIDE = '11.0.0'
@@ -31,20 +30,35 @@ HSA_OVERRIDE = '11.0.0'
 # Test physical CPU cores and all logical threads.
 THREADS = (*range(1, CPU_CORES + 1), CPU_THREADS)
 
-# Project directory names. "cuda" uses HIP/ROCm.
-SOLVERS = ('serial', 'openmp', 'cuda', 'cuda-openmp')
-GPU_SOLVERS = ('cuda', 'cuda-openmp')
+SOLVERS = ('serial', 'serial-SIMD', 'openmp', 'kokkos', 'kokkos-openmp', 'rocm')
+GPU_SOLVERS = ('kokkos', 'kokkos-openmp', 'rocm')
+KOKKOS_GPU_SOLVERS = ('kokkos', 'kokkos-openmp')
 
 EXECUTABLES = {
     'serial': 'lbm_3d',
+    'serial-SIMD': 'lbm_3d',
     'openmp': 'lbm_3d_openmp',
-    'cuda': 'lbm_kokkos',
-    'cuda-openmp': 'lbm_cuda_openmp',
+    'kokkos': 'lbm_kokkos',
+    'kokkos-openmp': 'lbm_cuda_openmp',
+    'rocm': 'lbm_rocm',
 }
 
 SKIP_ALIASES = {
-    'cuuda-openmp': 'cuda-openmp',
+    'cuda': 'kokkos',
+    'cuda-openmp': 'kokkos-openmp',
+    'cuuda-openmp': 'kokkos-openmp',
 }
+
+STEP_TIME_PATTERN = re.compile(r'^Time stepping: ([0-9.eE+-]+) s\b')
+
+def read_step_time(log_path):
+    with log_path.open() as log:
+        for line in log:
+            match = STEP_TIME_PATTERN.match(line)
+            if match:
+                return float(match[1])
+    raise ValueError(f'No solver time in {log_path.name}')
+
 
 # Solver progress output looks like "Done 20 steps" (the trailing period is
 # optional so both "Done 20 steps" and "Done 20 steps." match).
@@ -67,6 +81,7 @@ def parse_skipped(values, parser):
                 parser.error('--skip contains an empty solver name')
 
             name = SKIP_ALIASES.get(name, name)
+            name = next((solver for solver in SOLVERS if solver.lower() == name), name)
 
             if name not in SOLVERS:
                 parser.error(
@@ -150,11 +165,22 @@ def main():
 
     # Hardware / compiler settings
     parser.add_argument(
+        '--cpu-arch',
+        default='znver4',
+        help='host compiler -march value (default: znver4)'
+    )
+
+    parser.add_argument(
         '--hip-cxx',
         default='hipcc',
         help='ROCm HIP C++ compiler'
     )
 
+    parser.add_argument(
+        '--native-gfx1100',
+        action='store_true',
+        help='use a physical gfx1100 GPU without the Radeon 780M override'
+    )
     parser.add_argument(
         '--hip-host-threads',
         type=int,
@@ -172,7 +198,7 @@ def main():
     parser.add_argument(
         '--kokkos-source',
         type=Path,
-        help='local Kokkos 4.5.01 source, to avoid fetching'
+        help='local Kokkos source for the selected builds, to avoid fetching'
     )
 
     parser.add_argument(
@@ -202,8 +228,7 @@ def main():
         default=[],
         metavar='SOLVER[,SOLVER...]',
         help=(
-            'skip solvers in all stages: serial, openmp, '
-            'cuda, cuda-openmp. Repeatable and comma-separated.'
+            f'skip solvers in all stages: {", ".join(SOLVERS)}. Repeatable and comma-separated.'
         )
     )
 
@@ -212,7 +237,10 @@ def main():
     # The 780M (gfx1103) is not officially supported by ROCm; present it as
     # gfx1100. Set here so every child process (smoke tests and benchmarks)
     # inherits it. A value already exported in the shell takes precedence.
-    os.environ.setdefault('HSA_OVERRIDE_GFX_VERSION', HSA_OVERRIDE)
+    if args.native_gfx1100:
+        os.environ.pop('HSA_OVERRIDE_GFX_VERSION', None)
+    else:
+        os.environ.setdefault('HSA_OVERRIDE_GFX_VERSION', HSA_OVERRIDE)
 
     # ---------------------------------------------------------
     # Validate arguments
@@ -263,14 +291,14 @@ def main():
     print(f'CPU physical cores: {CPU_CORES}')
     print(f'CPU logical threads: {CPU_THREADS}')
 
-    print('GPU: Radeon 780M')
-    print(f'GPU architecture: {GPU_ARCH_LABEL}')
-    print(
-        'HSA_OVERRIDE_GFX_VERSION: '
-        f'{os.environ["HSA_OVERRIDE_GFX_VERSION"]}'
-    )
-    print(f'GPU Compute Units: {GPU_COMPUTE_UNITS}')
-    print(f'GPU stream processors: {GPU_STREAM_PROCESSORS}')
+    if args.native_gfx1100:
+        print('GPU target: native gfx1100')
+    else:
+        print('GPU: Radeon 780M (gfx1103)')
+        print(f'GPU target: gfx1100, HSA_OVERRIDE_GFX_VERSION={os.environ["HSA_OVERRIDE_GFX_VERSION"]}')
+        print(f'GPU Compute Units: {GPU_COMPUTE_UNITS}')
+        print(f'GPU stream processors: {GPU_STREAM_PROCESSORS}')
+    print(f'Build flags: -march={args.cpu_arch}, -O0 for every solver')
 
     print(f'Build jobs: {args.jobs}')
     print(f'HIP host threads: {args.hip_host_threads}')
@@ -306,7 +334,7 @@ def main():
             builds[name] = None
 
             print(
-                f'[{index}/4] {name}: SKIPPED',
+                f'[{index}/{len(SOLVERS)}] {name}: SKIPPED',
                 flush=True
             )
             continue
@@ -316,7 +344,7 @@ def main():
         # A cached Kokkos_ARCH_* from an earlier configure survives
         # reconfiguring and conflicts with the new one, so wipe it on request.
         if args.clean and name in GPU_SOLVERS and build.exists():
-            print(f'[{index}/4] {name}: removing old build dir', flush=True)
+            print(f'[{index}/{len(SOLVERS)}] {name}: removing old build dir', flush=True)
             shutil.rmtree(build)
 
         configure = [
@@ -324,12 +352,19 @@ def main():
             '-S', str(ROOT / name),
             '-B', str(build),
             '-DCMAKE_BUILD_TYPE=Release',
-            '-DCMAKE_CXX_FLAGS=-march=znver4',
-            '-DCMAKE_CXX_FLAGS_RELEASE=-O3 -DNDEBUG'
+            f'-DCMAKE_CXX_FLAGS=-march={args.cpu_arch}',
+            '-DCMAKE_CXX_FLAGS_RELEASE=-O0 -DNDEBUG'
         ]
 
         # HIP/ROCm configuration for the Radeon 780M.
         if name in GPU_SOLVERS:
+            configure += [
+                f'-DCMAKE_HIP_FLAGS=-march={args.cpu_arch}',
+                '-DCMAKE_HIP_FLAGS_RELEASE=-O0 -DNDEBUG',
+            ]
+        if name == 'rocm':
+            configure.append('-DCMAKE_HIP_ARCHITECTURES=gfx1100')
+        if name in KOKKOS_GPU_SOLVERS:
             configure += [
                 '-DLBM_USE_HIP=ON',
                 f'-DKokkos_ARCH_{GPU_ARCH}=ON',
@@ -341,7 +376,7 @@ def main():
                 '-DCMAKE_DISABLE_FIND_PACKAGE_Kokkos=ON'
             ]
 
-        if name != 'serial' and args.kokkos_source:
+        if name not in ('serial', 'rocm') and args.kokkos_source:
             configure += [
                 f'-DFETCHCONTENT_SOURCE_DIR_KOKKOS='
                 f'{args.kokkos_source.resolve()}'
@@ -352,7 +387,7 @@ def main():
         with log_path.open('w') as log:
             try:
                 print(
-                    f'[{index}/4] {name}: configuring...',
+                    f'[{index}/{len(SOLVERS)}] {name}: configuring...',
                     flush=True
                 )
 
@@ -364,7 +399,7 @@ def main():
                 )
 
                 print(
-                    f'[{index}/4] {name}: compiling...',
+                    f'[{index}/{len(SOLVERS)}] {name}: compiling...',
                     flush=True
                 )
 
@@ -384,7 +419,7 @@ def main():
                 builds[name] = build / EXECUTABLES[name]
 
                 print(
-                    f'[{index}/4] {name}: BUILD SUCCESS',
+                    f'[{index}/{len(SOLVERS)}] {name}: BUILD SUCCESS',
                     flush=True
                 )
 
@@ -413,14 +448,14 @@ def main():
 
         if name in skipped:
             print(
-                f'[{index}/4] {name}: SKIPPED',
+                f'[{index}/{len(SOLVERS)}] {name}: SKIPPED',
                 flush=True
             )
             continue
 
         if builds[name] is None:
             print(
-                f'[{index}/4] {name}: SKIPPED (BUILD FAILED)',
+                f'[{index}/{len(SOLVERS)}] {name}: SKIPPED (BUILD FAILED)',
                 flush=True
             )
 
@@ -428,7 +463,7 @@ def main():
             continue
 
         print(
-            f'[{index}/4] {name}: running one-step test...',
+            f'[{index}/{len(SOLVERS)}] {name}: running one-step test...',
             flush=True
         )
 
@@ -480,7 +515,7 @@ def main():
 
         if failure:
             print(
-                f'[{index}/4] {name}: FAILED ({failure})',
+                f'[{index}/{len(SOLVERS)}] {name}: FAILED ({failure})',
                 flush=True
             )
 
@@ -489,7 +524,7 @@ def main():
 
         else:
             print(
-                f'[{index}/4] {name}: PASSED',
+                f'[{index}/{len(SOLVERS)}] {name}: PASSED',
                 flush=True
             )
 
@@ -507,14 +542,15 @@ def main():
     # =========================================================
 
     cases = (
-        [('serial', 'serial', None)]
+        [('serial', 'serial', None), ('serial-SIMD', 'serial-SIMD', None)]
         + [
             (f'openmp-{n}', 'openmp', n)
             for n in THREADS
         ]
         + [
-            ('hip', 'cuda', None),
-            ('hip-openmp', 'cuda-openmp', args.hip_host_threads)
+            ('kokkos', 'kokkos', None),
+            ('kokkos-openmp', 'kokkos-openmp', args.hip_host_threads),
+            ('rocm', 'rocm', None)
         ]
     )
 
@@ -569,6 +605,7 @@ def main():
             continue
 
         samples = []
+        solver_times = []
         failure = ''
 
         print('\n' + '-' * 65)
@@ -640,6 +677,11 @@ def main():
                 if failure:
                     break
 
+                try:
+                    solver_times.append(read_step_time(log_path))
+                except (ValueError, OSError) as exc:
+                    failure = str(exc)
+                    break
                 samples.append(elapsed)
 
             print(
@@ -666,14 +708,16 @@ def main():
             )
 
         else:
-            best = min(samples)
+            winner = min(range(len(samples)), key=samples.__getitem__)
+            best = samples[winner]
 
             results.append(
                 (
                     label,
                     'OK',
                     *(f'{x:.6f}' for x in samples),
-                    f'{best:.6f}'
+                    f'{best:.6f}',
+                    f'{solver_times[winner]:.6f}'
                 )
             )
 
@@ -686,6 +730,12 @@ def main():
     # Save results
     # =========================================================
 
+    serial_best = next((float(row[5]) for row in results
+                        if row[0] == 'serial' and row[1] == 'OK'), None)
+
+    def speedup(row):
+        return f'{serial_best / float(row[5]):.3f}' if serial_best is not None and row[1] == 'OK' else ''
+
     results_path = args.output_dir / 'results.csv'
 
     with results_path.open('w', newline='') as file:
@@ -697,10 +747,13 @@ def main():
             'run_1_seconds',
             'run_2_seconds',
             'run_3_seconds',
-            'best_seconds'
+            'best_seconds',
+            'solver_seconds_on_best_run',
+            'speedup_vs_serial'
         ))
 
-        writer.writerows(results)
+        for row in results:
+            writer.writerow((*row, *([''] * (7 - len(row))), speedup(row)))
 
     # =========================================================
     # Final summary
@@ -710,11 +763,13 @@ def main():
     print('BENCHMARK SUMMARY')
     print('=' * 65)
 
-    for label, status, *times in results:
+    for row in results:
+        label, status, *times = row
         if status == 'OK':
             print(
                 f'{label:15} {status:10} '
-                f'best: {times[-1]} seconds'
+                f'best wall {times[3]} s | solver {times[4]} s'
+                + (f' | {speedup(row)}x vs serial' if speedup(row) else '')
             )
         else:
             print(f'{label:15} {status}')

@@ -1,7 +1,7 @@
 # D3Q19 Lattice Boltzmann Method
 
 A C++17 educational 3D computational fluid dynamics (CFD) solver with serial,
-Kokkos/OpenMP, Kokkos/CUDA and hybrid CUDA + OpenMP implementations. The
+OpenMP, native CUDA and ROCm, and Kokkos GPU implementations. The
 simulation uses a Cartesian D3Q19 lattice and a voxelized solid boundary.
 A standalone Kokkos Hello World example is also included.
 
@@ -10,11 +10,12 @@ A standalone Kokkos Hello World example is also included.
 | Directory | Description | Executable |
 |---|---|---|
 | `serial/` | Scalar baseline, compiled without optimization | `lbm_3d` |
-| `serial-SIMD/` | Optimized serial implementation with four-cell AVX collision | `lbm_3d` |
-| `openmp/` | Kokkos/OpenMP CPU implementation | `lbm_3d_openmp` |
+| `serial-SIMD/` | Single-threaded solver with four-cell AVX kernels | `lbm_3d` |
+| `openmp/` | OpenMP CPU solver with the same AVX kernels | `lbm_3d_openmp` |
 | `cuda/` | Native CUDA GPU implementation | `lbm_cuda` |
-| `kokkos/` | Kokkos/CUDA GPU implementation | `lbm_kokkos` |
-| `kokkos-openmp/` | Hybrid CUDA and OpenMP implementation | `lbm_cuda_openmp` |
+| `rocm/` | Native HIP/ROCm GPU implementation | `lbm_rocm` |
+| `kokkos/` | Kokkos CUDA or HIP GPU implementation | `lbm_kokkos` |
+| `kokkos-openmp/` | Kokkos CUDA or HIP with OpenMP host work | `lbm_cuda_openmp` |
 | `hello_world/` | Minimal Kokkos example | `HelloKokkos` |
 
 ## Build
@@ -25,9 +26,8 @@ CUDA + OpenMP builds require CUDA Toolkit (`nvcc` on `PATH`) and a compatible
 host compiler. A compatible NVIDIA GPU is required to run the CUDA
 executables, but not to compile them.
 
-CMake fetches Kokkos automatically when required, except for the CUDA + OpenMP
-implementation, which requires an existing Kokkos installation with both CUDA
-and OpenMP enabled. An Internet connection is needed for the initial download.
+CMake fetches Kokkos automatically when required, except for the Kokkos CUDA +
+OpenMP build, which requires an existing Kokkos installation with both enabled. An Internet connection is needed for the initial download.
 Run the following commands from the repository root. Each directory is an
 independent CMake project.
 
@@ -44,6 +44,10 @@ cmake --build build-serial --parallel
 cmake -S serial-SIMD -B build-serial-SIMD -DCMAKE_BUILD_TYPE=Release &&
 cmake --build build-serial-SIMD --parallel
 ```
+
+The SIMD build uses the Kokkos Serial execution space. The same source builds
+against Kokkos OpenMP below. Both use direction-major population planes,
+four-cell AVX kernels, and scalar handling for tails and mixed solid stencils.
 
 ### OpenMP
 
@@ -92,6 +96,45 @@ Replace the Kokkos paths with those of an existing installation compiled
 with both CUDA and OpenMP enabled for the target GPU. CUDA performs the
 numerical computations, while OpenMP parallelizes host-side geometry
 initialization, field copying and VTK buffer preparation.
+
+### ROCm on gfx1100
+
+The standalone ROCm solver uses HIP kernels and the HIP runtime. Install the
+ROCm HIP toolchain and replace `/opt/rocm` with its installation prefix if needed.
+The Kokkos HIP builds also require the rocThrust development package.
+
+```sh
+cmake -S rocm -B build-rocm -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_HIP_ARCHITECTURES=gfx1100 &&
+cmake --build build-rocm --parallel
+
+cmake -S kokkos -B build-kokkos-hip -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_COMPILER=hipcc -DLBM_USE_HIP=ON -DKokkos_ARCH_AMD_GFX1100=ON &&
+cmake --build build-kokkos-hip --parallel
+
+cmake -S kokkos-openmp -B build-kokkos-openmp-hip -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_COMPILER=hipcc -DLBM_USE_HIP=ON -DKokkos_ARCH_AMD_GFX1100=ON &&
+cmake --build build-kokkos-openmp-hip --parallel
+```
+
+The Radeon 780M identifies as gfx1103. For that GPU, the benchmark sets
+`HSA_OVERRIDE_GFX_VERSION=11.0.0` to try the gfx1100 binaries. On physical gfx1100
+hardware, pass `--native-gfx1100` to run with the actual device identifier.
+
+### Zen 4 benchmark
+
+```sh
+python3 benchmarks/benchmark_zen4.py
+```
+
+The script builds all selected variants, runs a one-step smoke test for each,
+then measures three runs per configuration. Defaults are 288×288×672,
+1,000 steps, snapshots every 500 steps, and progress every 200 steps. OpenMP runs
+at 1–8 and 16 threads. Kokkos-OpenMP uses eight host threads by default. The
+CSV reports best end-to-end wall time, time spent stepping the solver in that
+run, and speedup relative to scalar serial. Every solver is built with `-O0`,
+including HIP device code. The GPU population buffers alone require about
+15.8 GiB at the default grid for each solver.
 
 ### Hello World
 

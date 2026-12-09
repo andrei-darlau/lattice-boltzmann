@@ -3,16 +3,17 @@
 // then non-equilibrium extrapolation at the open boundaries.
 // Geometry setup and VTK/CSV serialization remain host-side.
 // Population storage is direction-major (LayoutLeft, cell index contiguous).
-// Build with the CUDA toolkit.
 
-#include "collision.cuh"
+#include "../common/host_fields.hpp"
 #include <cuda_runtime.h>
+#include "collision.cuh"
 #include <thrust/device_vector.h>
 #include <thrust/host_vector.h>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -339,8 +340,13 @@ class Solver {
     forces << "step,Fx,Fy,Fz,Cd\n" << std::setprecision(17);
     print_banner();
     write_vtk(0);
-    for (int t=1;t<=cfg_.steps;++t) {
+    using Clock=std::chrono::steady_clock;
+    Clock::duration solver_time{};
+    for (int completed=0;completed<cfg_.steps;++completed) {
+      const int t=completed+1;
+      const auto start=Clock::now();
       time_step();
+      solver_time+=Clock::now()-start;
       accumulate_mean_cd(t);
       if (t%cfg_.force_every==0 || t==cfg_.steps) write_force_row(forces,t);
       if (cfg_.progress_every>0 && t%cfg_.progress_every==0)
@@ -353,6 +359,8 @@ class Solver {
     if (!forces) throw std::runtime_error("Error writing " + force_path.string());
     std::cout << "Mean Cd over last 25% of steps: " << std::setprecision(10)
               << cd_sum_/cd_count_ << '\n';
+    std::cout << "Time stepping: " << std::setprecision(9)
+              << std::chrono::duration<double>(solver_time).count() << " s\n";
   }
 
  private:
@@ -429,13 +437,12 @@ class Solver {
     std::size_t solid_count=0;
     for(int z=0;z<cfg_.nz;++z) {
       const double r=profile_.radius_at(static_cast<double>(z));
-      for(int y=0;y<cfg_.ny;++y) for(int x=0;x<cfg_.nx;++x) {
-        const auto i=idx(x,y,z,cfg_.nx,cfg_.ny);
-        const double dx=x-xc_, dy=y-yc_;
-        solid_[i]=(r>0.0 && dx*dx+dy*dy<=r*r) ||
-                  plates_.inside(dx,dy,z) ||
-                  (cfg_.canopy && canopy_.inside(x,y,z));
-        solid_count+=solid_[i];
+      for(int y=0;y<cfg_.ny;++y) {
+        auto* row=solid_.data()+idx(0,y,z,cfg_.nx,cfg_.ny);
+        const double dy=y-yc_;
+        solid_count+=lbm_host::voxelize_row(row,cfg_.nx,xc_,dy,r,[&](int x) {
+          return plates_.inside(x-xc_,dy,z) || (cfg_.canopy && canopy_.inside(x,y,z));
+        });
       }
     }
     if (!solid_count) throw std::runtime_error("No solid cells in geometry");
@@ -483,7 +490,7 @@ class Solver {
   }
 
   void print_banner() const {
-    std::cout << "Native CUDA D3Q19 BGK (" << "CUDA native" << "), grid " << cfg_.nx << 'x' << cfg_.ny << 'x' << cfg_.nz
+    std::cout << "Native CUDA D3Q19 BGK, grid " << cfg_.nx << 'x' << cfg_.ny << 'x' << cfg_.nz
               << ", generic ogive body radius=" << radius_
               << ", U=" << cfg_.u_in << ", Re=" << cfg_.reynolds
               << ", nu=" << viscosity_ << ", tau=" << tau_
@@ -587,8 +594,7 @@ class Solver {
       write_float(out,F.ux[i]); write_float(out,F.uy[i]); write_float(out,F.uz[i]);
     }
     little_endian(out,scalar_bytes,8);
-    for(std::size_t i=0;i<n_;++i)
-      write_float(out,std::sqrt(F.ux[i]*F.ux[i]+F.uy[i]*F.uy[i]+F.uz[i]*F.uz[i]));
+    lbm_host::write_speed(out,F.ux.data(),F.uy.data(),F.uz.data(),n_);
     little_endian(out,scalar_bytes,8);
     for (float v:F.rho) write_float(out,v);
     little_endian(out,scalar_bytes,8);

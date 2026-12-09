@@ -5,11 +5,13 @@
 // Population storage is direction-major (LayoutLeft, cell index contiguous).
 // Build with Kokkos 4.x or newer, with CUDA enabled for NVIDIA GPUs.
 
+#include "../common/host_fields.hpp"
 #include "../common/collision_bgk.hpp"
 #include <Kokkos_MathematicalFunctions.hpp>
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -258,8 +260,13 @@ class Solver {
     forces << "step,Fx,Fy,Fz,Cd\n" << std::setprecision(17);
     print_banner();
     write_vtk(0);
-    for (int t=1;t<=cfg_.steps;++t) {
+    using Clock=std::chrono::steady_clock;
+    Clock::duration solver_time{};
+    for (int completed=0;completed<cfg_.steps;++completed) {
+      const int t=completed+1;
+      const auto start=Clock::now();
       time_step();
+      solver_time+=Clock::now()-start;
       accumulate_mean_cd(t);
       if (t%cfg_.force_every==0 || t==cfg_.steps) write_force_row(forces,t);
       if (cfg_.progress_every>0 && t%cfg_.progress_every==0)
@@ -272,6 +279,8 @@ class Solver {
     if (!forces) throw std::runtime_error("Error writing " + force_path.string());
     std::cout << "Mean Cd over last 25% of steps: " << std::setprecision(10)
               << cd_sum_/cd_count_ << '\n';
+    std::cout << "Time stepping: " << std::setprecision(9)
+              << std::chrono::duration<double>(solver_time).count() << " s\n";
   }
 
  private:
@@ -280,6 +289,8 @@ class Solver {
   std::vector<std::uint8_t> solid_;
   Mask solid_device_;
   Populations f_, next_;
+  Kokkos::View<int,Memory> invalid_{"invalid"};
+  Kokkos::View<double[3],Memory> force_{"force"};
   double radius_=0, viscosity_=0, tau_=0;
   double xc_=0, yc_=0;
   RevolvedProfile profile_{};
@@ -346,13 +357,12 @@ class Solver {
     std::size_t solid_count=0;
     for(int z=0;z<cfg_.nz;++z) {
       const double r=profile_.radius_at(static_cast<double>(z));
-      for(int y=0;y<cfg_.ny;++y) for(int x=0;x<cfg_.nx;++x) {
-        const auto i=idx(x,y,z,cfg_.nx,cfg_.ny);
-        const double dx=x-xc_, dy=y-yc_;
-        solid_[i]=(r>0.0 && dx*dx+dy*dy<=r*r) ||
-                  plates_.inside(dx,dy,z) ||
-                  (cfg_.canopy && canopy_.inside(x,y,z));
-        solid_count+=solid_[i];
+      for(int y=0;y<cfg_.ny;++y) {
+        auto* row=solid_.data()+idx(0,y,z,cfg_.nx,cfg_.ny);
+        const double dy=y-yc_;
+        solid_count+=lbm_host::voxelize_row(row,cfg_.nx,xc_,dy,r,[&](int x) {
+          return plates_.inside(x-xc_,dy,z) || (cfg_.canopy && canopy_.inside(x,y,z));
+        });
       }
     }
     if (!solid_count) throw std::runtime_error("No solid cells in geometry");
@@ -377,9 +387,15 @@ class Solver {
   // Each scalar reduction completes before returning its host result.
   // Thus collision completes before streaming, and streaming before BCs.
   void time_step() {
+    Kokkos::deep_copy(invalid_,0);
+    Kokkos::deep_copy(force_,0.0);
     collide();
     stream();
     set_open_boundaries();
+    const auto host_invalid=Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),invalid_);
+    const auto host_force=Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),force_);
+    if(host_invalid()) throw std::runtime_error("Invalid flow state during collision or open boundaries");
+    fx_=host_force(0); fy_=host_force(1); fz_=host_force(2);
     std::swap(f_,next_); // O(1): swap View handles, not population data
   }
 
@@ -387,31 +403,30 @@ class Solver {
   void collide() {
     const auto f=f_; const auto mask=solid_device_; const auto s=lattice;
     const double tau=tau_, cs=cfg_.smagorinsky, omega=1.0/tau_;
-    Index invalid=0;
-    Kokkos::parallel_reduce("LBM::collision",Policy(0,n_),
-      KOKKOS_LAMBDA(Index i,Index& bad) {
+    const auto invalid=invalid_;
+    Kokkos::parallel_for("LBM::collision",Policy(0,n_),
+      KOKKOS_LAMBDA(Index i) {
         if(mask(i)) return;
         double fi[Q];
         for(int q=0;q<Q;++q) fi[q]=f(i,q);
         Macros m;
-        if(!compute_moments(s,fi,m)) { ++bad; return; }
+        if(!compute_moments(s,fi,m)) { Kokkos::atomic_store(&invalid(),1); return; }
         const double local_tau=(cs>0.0)?smagorinsky_tau(s,fi,m,tau,cs):tau;
-        if(!Kokkos::isfinite(local_tau) || !(local_tau>0.0)) { ++bad; return; }
+        if(!Kokkos::isfinite(local_tau) || !(local_tau>0.0)) { Kokkos::atomic_store(&invalid(),1); return; }
         lbm_kokkos::bgk_relax(fi,m.rho,m.ux,m.uy,m.uz,cs>0.0 ? 1.0/local_tau : omega);
         for(int q=0;q<Q;++q) f(i,q)=fi[q];
-      },Kokkos::Sum<Index>(invalid));
-    if(invalid) throw std::runtime_error("Invalid density, velocity or tau during collision");
+      });
   }
 
   // Pull from the read-only post-collision buffer. All work items write
-  // distinct destinations in next_. Momentum exchange uses a 3-way reduction.
+  // distinct destinations in next_. Only cells with momentum exchange update the force.
   void stream() {
     const int nx=cfg_.nx,ny=cfg_.ny,nz=cfg_.nz;
     const Index plane=static_cast<Index>(nx)*ny;
     const auto f=f_, next=next_; const auto mask=solid_device_; const auto s=lattice;
-    double fx=0,fy=0,fz=0;
-    Kokkos::parallel_reduce("LBM::stream_bounce_back",Policy(plane,plane*(nz-1)),
-      KOKKOS_LAMBDA(Index i,double& sx_force,double& sy_force,double& sz_force) {
+    const auto force=force_;
+    Kokkos::parallel_for("LBM::stream_bounce_back",Policy(plane,plane*(nz-1)),
+      KOKKOS_LAMBDA(Index i) {
         if(mask(i)) return;
         int x,y,z; coordinates(i,nx,ny,x,y,z);
         double lx=0,ly=0,lz=0;
@@ -431,9 +446,10 @@ class Solver {
             next(i,q)=f(source,q);
           }
         }
-        sx_force+=lx; sy_force+=ly; sz_force+=lz;
-      },Kokkos::Sum<double>(fx),Kokkos::Sum<double>(fy),Kokkos::Sum<double>(fz));
-    fx_=fx; fy_=fy; fz_=fz;
+        if(lx!=0) Kokkos::atomic_add(&force(0),lx);
+        if(ly!=0) Kokkos::atomic_add(&force(1),ly);
+        if(lz!=0) Kokkos::atomic_add(&force(2),lz);
+      });
   }
 
   // Both independent open faces are updated from already-streamed interior
@@ -442,22 +458,21 @@ class Solver {
     const Index plane=static_cast<Index>(cfg_.nx)*cfg_.ny;
     const int nz=cfg_.nz; const double u=cfg_.u_in;
     const auto next=next_; const auto s=lattice;
-    Index invalid=0;
-    Kokkos::parallel_reduce("LBM::open_boundaries",Policy(0,2*plane),
-      KOKKOS_LAMBDA(Index j,Index& bad) {
+    const auto invalid=invalid_;
+    Kokkos::parallel_for("LBM::open_boundaries",Policy(0,2*plane),
+      KOKKOS_LAMBDA(Index j) {
         const bool inlet=j<plane;
         const Index xy=inlet?j:j-plane;
         const Index dest=inlet?xy:xy+(nz-1)*plane;
         const Index adj=inlet?xy+plane:xy+(nz-2)*plane;
         Macros a;
-        if(!read_moments(s,next,adj,a)) { ++bad; return; }
+        if(!read_moments(s,next,adj,a)) { Kokkos::atomic_store(&invalid(),1); return; }
         double imposed[Q], adjacent[Q];
         if (inlet) lbm_kokkos::equilibria(imposed,a.rho,0.0,0.0,u);
         else lbm_kokkos::equilibria(imposed,1.0,a.ux,a.uy,a.uz);
         lbm_kokkos::equilibria(adjacent,a.rho,a.ux,a.uy,a.uz);
         for(int q=0;q<Q;++q) next(dest,q)=imposed[q]+next(adj,q)-adjacent[q];
-      },Kokkos::Sum<Index>(invalid));
-    if(invalid) throw std::runtime_error("Invalid density or velocity at open boundary");
+      });
   }
 
   // ======================= DIAGNOSTICS ===================================
@@ -617,8 +632,7 @@ class Solver {
       write_float(out,F.ux[i]); write_float(out,F.uy[i]); write_float(out,F.uz[i]);
     }
     little_endian(out,scalar_bytes,8);
-    for(std::size_t i=0;i<n_;++i)
-      write_float(out,std::sqrt(F.ux[i]*F.ux[i]+F.uy[i]*F.uy[i]+F.uz[i]*F.uz[i]));
+    lbm_host::write_speed(out,F.ux.data(),F.uy.data(),F.uz.data(),n_);
     little_endian(out,scalar_bytes,8);
     for (float v:F.rho) write_float(out,v);
     little_endian(out,scalar_bytes,8);
