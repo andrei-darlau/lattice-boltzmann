@@ -9,7 +9,8 @@ A standalone Kokkos Hello World example is also included.
 
 | Directory | Description | Executable |
 |---|---|---|
-| `serial/` | Single-threaded C++ implementation | `lbm_3d` |
+| `serial/` | Scalar baseline, compiled without optimization | `lbm_3d` |
+| `serial-SIMD/` | Optimized serial implementation with four-cell AVX collision | `lbm_3d` |
 | `openmp/` | Kokkos/OpenMP CPU implementation | `lbm_3d_openmp` |
 | `cuda/` | Native CUDA GPU implementation | `lbm_cuda` |
 | `kokkos/` | Kokkos/CUDA GPU implementation | `lbm_kokkos` |
@@ -35,6 +36,13 @@ independent CMake project.
 ```sh
 cmake -S serial -B build-serial -DCMAKE_BUILD_TYPE=Release &&
 cmake --build build-serial --parallel
+```
+
+### Serial SIMD
+
+```sh
+cmake -S serial-SIMD -B build-serial-SIMD -DCMAKE_BUILD_TYPE=Release &&
+cmake --build build-serial-SIMD --parallel
 ```
 
 ### OpenMP
