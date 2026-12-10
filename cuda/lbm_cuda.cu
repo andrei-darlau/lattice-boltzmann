@@ -1,10 +1,11 @@
 // Native CUDA D3Q19 LBM: one work item per lattice cell.
-// Collision in place, pull streaming into a second full-domain buffer,
+// Collision in place, pull streaming into a second local buffer,
 // then non-equilibrium extrapolation at the open boundaries.
 // Geometry setup and VTK/CSV serialization remain host-side.
 // Population storage is direction-major (LayoutLeft, cell index contiguous).
 
 #include "../common/host_fields.hpp"
+#include "../common/gpu_domain.hpp"
 #include <cuda_runtime.h>
 #include "collision.cuh"
 #include <thrust/device_vector.h>
@@ -55,7 +56,11 @@ using Index = std::int64_t;
 struct Populations {
   double* ptr;
   Index n;
+#ifdef LBM_CUDA_3D
+  __host__ __device__ __forceinline__ double& operator()(Index i,int q) const { return ptr[q*n+i]; }
+#else
   __host__ __device__ double& operator()(Index i,int q) const { return ptr[q*n+i]; }
+#endif
 };
 static void check(cudaError_t status) {
   if(status!=cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
@@ -77,7 +82,7 @@ struct Macros { double rho, ux, uy, uz; };
 
 void usage(const char* name) {
   std::cout << "Usage: " << name << " [--nx N] [--ny N] [--nz N]"
-               " [--steps N] [--every N] [--u U] [--re RE]"
+               " [--steps N] [--every N (0 disables snapshots)] [--u U] [--re RE]"
                " [--smagorinsky CS] [--canopy 0|1] [--canopy-gap G]"
                " [--canopy-radius R] [--force-every N] [--progress-every N] [--out DIRECTORY]\n"
                "Canopy defaults to 0; gap and radius are in body radii (defaults 4.0 and 1.6); "
@@ -110,8 +115,8 @@ Config parse_args(int argc, char** argv) {
     else if (a=="--out") c.out=v;
     else throw std::invalid_argument("Unknown option: " + a);
   }
-  if (c.nx<28 || c.ny<28 || c.nz<64 || c.steps<1 || c.every<1)
-    throw std::invalid_argument("Grid must be at least 28x28x64; steps/every >= 1");
+  if (c.nx<28 || c.ny<28 || c.nz<64 || c.steps<1 || c.every<0)
+    throw std::invalid_argument("Grid must be at least 28x28x64; steps >= 1 and every >= 0");
   if (c.progress_every<0) throw std::invalid_argument("Require progress-every >= 0");
   if (c.force_every<1 || !std::isfinite(c.canopy_gap) || c.canopy_gap<0 ||
       !std::isfinite(c.canopy_radius) || c.canopy_radius<=0)
@@ -244,30 +249,66 @@ __global__ void initialize_kernel(Populations f, Populations next, Index n, doub
   double eq[Q]; lbm_cuda::equilibria(eq,1.0,0.0,0.0,u);
   for(int q=0;q<Q;++q) f(i,q)=next(i,q)=eq[q];
 }
-__global__ void collision_kernel(Populations f,const std::uint8_t* mask,Index n,Stencil s,
-                                 double tau,double cs,int* invalid) {
+__global__ void collision_kernel(Populations f,const std::uint8_t* mask,Index begin,Index end,Stencil s,
+                                 double tau,double cs,int* invalid
+#ifdef LBM_CUDA_3D
+                                 ,double omega
+#endif
+                                 ) {
   Index i=static_cast<Index>(blockIdx.x)*blockDim.x+threadIdx.x;
-  if(i>=n || mask[i]) return;
+  i+=begin;
+  if(i>=end || mask[i]) return;
   double fi[Q]; for(int q=0;q<Q;++q) fi[q]=f(i,q);
   Macros m;
   if(!compute_moments(s,fi,m)) { atomicExch(invalid,1); return; }
   double local=cs>0 ? smagorinsky_tau(s,fi,m,tau,cs) : tau;
   if(!isfinite(local) || local<=0) { atomicExch(invalid,1); return; }
+#ifdef LBM_CUDA_3D
+  lbm_cuda::bgk_relax(fi,m.rho,m.ux,m.uy,m.uz,cs>0 ? 1.0/local : omega);
+#else
   lbm_cuda::bgk_relax(fi,m.rho,m.ux,m.uy,m.uz,1.0/local);
+#endif
   for(int q=0;q<Q;++q) f(i,q)=fi[q];
 }
+#ifdef LBM_CUDA_3D
+struct NeighborOffsets {
+  Index values[Q];
+};
+
+__global__ void stream_3d(Populations f, Populations next, const std::uint8_t* mask,
+                          int nx, int ny, int nz, Stencil s, NeighborOffsets offsets,
+                          double* force) {
+  const int x=blockIdx.x*blockDim.x+threadIdx.x;
+  const int y=blockIdx.y*blockDim.y+threadIdx.y;
+  const int z=1+blockIdx.z*blockDim.z+threadIdx.z;
+  if (x>=nx || y>=ny || z>=nz-1) return;
+  const Index i=idx(x,y,z,nx,ny);
+  if (mask[i]) return;
+  const Index plane=static_cast<Index>(nx)*ny;
+  const bool at_periodic_edge=x==0 || x==nx-1 || y==0 || y==ny-1;
+#else
 __global__ void stream_kernel(Populations f,Populations next,const std::uint8_t* mask,
                               int nx,int ny,int nz,Stencil s,double* force) {
   Index plane=static_cast<Index>(nx)*ny;
   Index i=plane+static_cast<Index>(blockIdx.x)*blockDim.x+threadIdx.x;
   if(i>=plane*(nz-1) || mask[i]) return;
   int x,y,z; coordinates(i,nx,ny,x,y,z);
+#endif
   double fx=0,fy=0,fz=0;
   for(int q=0;q<Q;++q) {
+#ifdef LBM_CUDA_3D
+    Index source=i+offsets.values[q];
+    if (at_periodic_edge) {
+      const int sx=x-s.cx[q], sy=y-s.cy[q];
+      if (sx<0) source+=nx; else if (sx>=nx) source-=nx;
+      if (sy<0) source+=plane; else if (sy>=ny) source-=plane;
+    }
+#else
     int sx=x-s.cx[q],sy=y-s.cy[q];
     if(sx<0) sx+=nx; else if(sx>=nx) sx-=nx;
     if(sy<0) sy+=ny; else if(sy>=ny) sy-=ny;
     Index source=idx(sx,sy,z-s.cz[q],nx,ny);
+#endif
     if(mask[source]) {
       int oq=s.opposite[q]; double reflected=f(i,oq); next(i,q)=reflected;
       fx+=2*reflected*s.cx[oq]; fy+=2*reflected*s.cy[oq]; fz+=2*reflected*s.cz[oq];
@@ -277,9 +318,9 @@ __global__ void stream_kernel(Populations f,Populations next,const std::uint8_t*
   if(fy!=0) atomicAdd(force+1,fy);
   if(fz!=0) atomicAdd(force+2,fz);
 }
-__global__ void boundary_kernel(Populations next,Index plane,int nz,double u,Stencil s,int* invalid) {
+__global__ void boundary_kernel(Populations next,Index plane,int nz,double u,Stencil s,int* invalid,bool lower,bool upper) {
   Index j=static_cast<Index>(blockIdx.x)*blockDim.x+threadIdx.x;
-  if(j>=2*plane) return;
+  if(j>=2*plane || (j<plane ? !lower : !upper)) return;
   bool inlet=j<plane; Index xy=inlet?j:j-plane;
   Index dest=inlet?xy:xy+(nz-1)*plane, adj=inlet?xy+plane:xy+(nz-2)*plane;
   Macros a;
@@ -317,7 +358,8 @@ static unsigned blocks(Index n) { return static_cast<unsigned>((n+255)/256); }
 class Solver {
  public:
   explicit Solver(Config c) : cfg_(std::move(c)),
-      n_(static_cast<std::size_t>(cfg_.nx)*cfg_.ny*cfg_.nz),
+      domain_(cfg_.nx,cfg_.ny,cfg_.nz),
+      n_(static_cast<std::size_t>(cfg_.nx)*cfg_.ny*domain_.depth()),
       solid_(n_,0) {
     configure_physics();
     configure_body_profile();
@@ -333,13 +375,16 @@ class Solver {
   }
 
   void run() {
-    std::filesystem::create_directories(cfg_.out);
-    const auto force_path=std::filesystem::path(cfg_.out)/"forces.csv";
-    std::ofstream forces(force_path);
-    if (!forces) throw std::runtime_error("Cannot write " + force_path.string());
-    forces << "step,Fx,Fy,Fz,Cd\n" << std::setprecision(17);
-    print_banner();
-    write_vtk(0);
+    std::ofstream forces;
+    if (domain_.root()) {
+      std::filesystem::create_directories(cfg_.out);
+      const auto force_path=std::filesystem::path(cfg_.out)/"forces.csv";
+      forces.open(force_path);
+      if (!forces) throw std::runtime_error("Cannot write " + force_path.string());
+      forces << "step,Fx,Fy,Fz,Cd\n" << std::setprecision(17);
+      print_banner();
+    }
+    if (cfg_.every>0) write_vtk(0);
     using Clock=std::chrono::steady_clock;
     Clock::duration solver_time{};
     for (int completed=0;completed<cfg_.steps;++completed) {
@@ -348,23 +393,28 @@ class Solver {
       time_step();
       solver_time+=Clock::now()-start;
       accumulate_mean_cd(t);
-      if (t%cfg_.force_every==0 || t==cfg_.steps) write_force_row(forces,t);
-      if (cfg_.progress_every>0 && t%cfg_.progress_every==0)
+      if (domain_.root() && (t%cfg_.force_every==0 || t==cfg_.steps)) write_force_row(forces,t);
+      if (domain_.root() && cfg_.progress_every>0 && t%cfg_.progress_every==0)
         std::cout << "Done " << t << " steps" << std::endl;
-      if (t%cfg_.every==0 || t==cfg_.steps) {
+      if (cfg_.every>0 && (t%cfg_.every==0 || t==cfg_.steps)) {
+#ifndef LBM_MPI
         report(t);
+#endif
         write_vtk(t);
       }
     }
-    if (!forces) throw std::runtime_error("Error writing " + force_path.string());
+    const double seconds=domain_.max_time(std::chrono::duration<double>(solver_time).count());
+    if (!domain_.root()) return;
+    if (!forces) throw std::runtime_error("Error writing forces.csv");
     std::cout << "Mean Cd over last 25% of steps: " << std::setprecision(10)
               << cd_sum_/cd_count_ << '\n';
     std::cout << "Time stepping: " << std::setprecision(9)
-              << std::chrono::duration<double>(solver_time).count() << " s\n";
+              << seconds << " s\n";
   }
 
  private:
   Config cfg_;
+  lbm_gpu::Domain domain_;
   std::size_t n_;
   std::vector<std::uint8_t> solid_;
   thrust::device_vector<std::uint8_t> solid_device_;
@@ -435,17 +485,18 @@ class Solver {
   // Rasterise body + plates + optional canopy into the Cartesian solid mask.
   void voxelize_geometry() {
     std::size_t solid_count=0;
-    for(int z=0;z<cfg_.nz;++z) {
-      const double r=profile_.radius_at(static_cast<double>(z));
+    for(int z=0;z<domain_.depth();++z) {
+      const int global_z=z+domain_.origin();
+      const double r=profile_.radius_at(static_cast<double>(global_z));
       for(int y=0;y<cfg_.ny;++y) {
         auto* row=solid_.data()+idx(0,y,z,cfg_.nx,cfg_.ny);
         const double dy=y-yc_;
         solid_count+=lbm_host::voxelize_row(row,cfg_.nx,xc_,dy,r,[&](int x) {
-          return plates_.inside(x-xc_,dy,z) || (cfg_.canopy && canopy_.inside(x,y,z));
+          return plates_.inside(x-xc_,dy,global_z) || (cfg_.canopy && canopy_.inside(x,y,global_z));
         });
       }
     }
-    if (!solid_count) throw std::runtime_error("No solid cells in geometry");
+    if (!domain_.any_solid(solid_count>0)) throw std::runtime_error("No solid cells in geometry");
   }
 
  public:
@@ -461,14 +512,34 @@ class Solver {
     auto force=thrust::raw_pointer_cast(force_.data());
     check(cudaMemset(invalid,0,sizeof(int)));
     check(cudaMemset(force,0,3*sizeof(double)));
-    collision_kernel<<<blocks(n_),256>>>(f_,mask,n_,lattice,tau_,cfg_.smagorinsky,invalid);
-    Index plane=static_cast<Index>(cfg_.nx)*cfg_.ny;
-    stream_kernel<<<blocks(plane*(cfg_.nz-2)),256>>>(f_,next_,mask,cfg_.nx,cfg_.ny,cfg_.nz,lattice,force);
-    boundary_kernel<<<blocks(2*plane),256>>>(next_,plane,cfg_.nz,cfg_.u_in,lattice,invalid);
+    const Index begin=domain_.owned_begin(), end=domain_.owned_end();
+#ifdef LBM_CUDA_3D
+    collision_kernel<<<blocks(end-begin),256>>>(f_,mask,begin,end,lattice,tau_,cfg_.smagorinsky,invalid,1.0/tau_);
+#else
+    collision_kernel<<<blocks(end-begin),256>>>(f_,mask,begin,end,lattice,tau_,cfg_.smagorinsky,invalid);
+#endif
+    check(cudaGetLastError());
+    domain_.exchange(f_.ptr,f_.n);
+    const Index plane=static_cast<Index>(cfg_.nx)*cfg_.ny;
+    const int nz=domain_.depth();
+#ifdef LBM_CUDA_3D
+    NeighborOffsets offsets{};
+    for (int q=0;q<Q;++q)
+      offsets.values[q]=-lattice.cx[q]-static_cast<Index>(cfg_.nx)*lattice.cy[q]-plane*lattice.cz[q];
+    // Map each warp to adjacent X cells in the direction-major allocation.
+    const dim3 block(32,4,2);
+    const dim3 grid(1+(cfg_.nx-1)/block.x,1+(cfg_.ny-1)/block.y,1+(nz-3)/block.z);
+    stream_3d<<<grid,block>>>(f_,next_,mask,cfg_.nx,cfg_.ny,nz,lattice,offsets,force);
+#else
+    stream_kernel<<<blocks(plane*(nz-2)),256>>>(f_,next_,mask,cfg_.nx,cfg_.ny,nz,lattice,force);
+#endif
+    if (domain_.inlet() || domain_.outlet())
+      boundary_kernel<<<blocks(2*plane),256>>>(next_,plane,nz,cfg_.u_in,lattice,invalid,domain_.inlet(),domain_.outlet());
     check(cudaGetLastError());
     int bad=0; double totals[3];
     check(cudaMemcpy(&bad,invalid,sizeof(int),cudaMemcpyDeviceToHost));
     check(cudaMemcpy(totals,force,sizeof(totals),cudaMemcpyDeviceToHost));
+    domain_.sum_step(totals[0],totals[1],totals[2],bad);
     if(bad) throw std::runtime_error("Invalid flow state during time step");
     fx_=totals[0]; fy_=totals[1]; fz_=totals[2];
     std::swap(f_,next_);
@@ -513,6 +584,10 @@ class Solver {
 
   void report(int t) const {
     const FlowStats s=scan_flow_stats();
+    report_stats(t,s);
+  }
+
+  void report_stats(int t, const FlowStats& s) const {
     if (s.minrho<0.3 || s.maxrho>2.0 || s.maxu>0.35)
       throw std::runtime_error("Flow became unstable; reduce U/Re or refine grid");
     std::cout << "step " << std::setw(6) << t << " | rho ["
@@ -533,7 +608,7 @@ class Solver {
     int* bad=thrust::raw_pointer_cast(invalid.data());
     const auto* mask=thrust::raw_pointer_cast(solid_device_.data());
     fields_kernel<<<blocks(n_),256>>>(f_,mask,n_,lattice,fields,bad);
-    curl_kernel<<<blocks(n_),256>>>(fields,mask,n_,cfg_.nx,cfg_.ny,cfg_.nz);
+    curl_kernel<<<blocks(n_),256>>>(fields,mask,n_,cfg_.nx,cfg_.ny,domain_.depth());
     check(cudaGetLastError());
     int failed=0; check(cudaMemcpy(&failed,bad,sizeof(int),cudaMemcpyDeviceToHost));
     if(failed) throw std::runtime_error("Invalid flow state during field gathering");
@@ -560,7 +635,7 @@ class Solver {
   }
 
   // Serialise the gathered fields as a binary .vti ImageData file.
-  LBM_HOT void write_vti(int t,const Fields& F) const {
+  LBM_HOT void write_vti(int t,const Fields& F,const std::vector<std::uint8_t>& mask) const {
     const int nx=cfg_.nx,ny=cfg_.ny,nz=cfg_.nz;
     std::ostringstream name;
     name << "flow_" << std::setw(6) << std::setfill('0') << t << ".vti";
@@ -570,7 +645,7 @@ class Solver {
 
     // Offsets count bytes from the first byte after the appended-data underscore.
     // Each raw block starts with a UInt64 byte count, followed by its payload.
-    const std::uint64_t count=static_cast<std::uint64_t>(n_);
+    const std::uint64_t count=static_cast<std::uint64_t>(mask.size());
     const std::uint64_t vector_bytes=count*3*4, scalar_bytes=count*4;
     const std::uint64_t speed_offset=8+vector_bytes;
     const std::uint64_t density_offset=speed_offset+8+scalar_bytes;
@@ -590,33 +665,63 @@ class Solver {
            "      </PointData>\n      <CellData/>\n    </Piece>\n  </ImageData>\n"
            "  <AppendedData encoding=\"raw\">_";
     little_endian(out,vector_bytes,8);
-    for(std::size_t i=0;i<n_;++i) {
+    for(std::size_t i=0;i<mask.size();++i) {
       write_float(out,F.ux[i]); write_float(out,F.uy[i]); write_float(out,F.uz[i]);
     }
     little_endian(out,scalar_bytes,8);
-    lbm_host::write_speed(out,F.ux.data(),F.uy.data(),F.uz.data(),n_);
+    lbm_host::write_speed(out,F.ux.data(),F.uy.data(),F.uz.data(),mask.size());
     little_endian(out,scalar_bytes,8);
     for (float v:F.rho) write_float(out,v);
     little_endian(out,scalar_bytes,8);
     for (float v:F.wmag) write_float(out,v);
     little_endian(out,count,8);
-    out.write(reinterpret_cast<const char*>(solid_.data()),
-              static_cast<std::streamsize>(solid_.size()));
+    out.write(reinterpret_cast<const char*>(mask.data()),
+              static_cast<std::streamsize>(mask.size()));
     out << "</AppendedData>\n</VTKFile>\n";
     if(!out) throw std::runtime_error("Error writing " + filename.string());
     std::cout << "wrote " << filename.string() << '\n';
   }
 
   void write_vtk(int t) const {
+#ifdef LBM_MPI
+    domain_.exchange(f_.ptr,f_.n);
+#endif
     Fields F;
     gather_fields(F);
-    write_vti(t,F);
+    domain_.gather(F.ux);
+    domain_.gather(F.uy);
+    domain_.gather(F.uz);
+    domain_.gather(F.rho);
+    domain_.gather(F.wmag);
+    auto mask=solid_;
+    domain_.gather(mask);
+    if (!domain_.root()) return;
+#ifdef LBM_MPI
+    if (t>0) {
+      FlowStats stats{std::numeric_limits<double>::max(),0,0};
+      for (std::size_t i=0;i<mask.size();++i) {
+        if (mask[i]) continue;
+        const double x=F.ux[i], y=F.uy[i], z=F.uz[i];
+        stats.minrho=std::min(stats.minrho,static_cast<double>(F.rho[i]));
+        stats.maxrho=std::max(stats.maxrho,static_cast<double>(F.rho[i]));
+        stats.maxu=std::max(stats.maxu,std::sqrt(x*x+y*y+z*z));
+      }
+      report_stats(t,stats);
+    }
+#endif
+    write_vti(t,F,mask);
   }
 };
 } // namespace
 
 int main(int argc,char** argv) {
+#ifdef LBM_MPI
+  lbm_mpi::Session mpi(argc,argv);
+#endif
   try {
+#ifdef LBM_MPI
+    lbm_mpi::select_device();
+#endif
     for(int k=1;k<argc;++k) {
       const std::string arg=argv[k];
       if(arg=="--help" || arg=="-h") { usage(argv[0]); return EXIT_SUCCESS; }
@@ -624,7 +729,11 @@ int main(int argc,char** argv) {
     Solver(parse_args(argc,argv)).run();
   }
   catch(const std::exception& e) {
-    std::cerr << "Error: " << e.what() << '\n'; return EXIT_FAILURE;
+    std::cerr << "Error: " << e.what() << '\n';
+#ifdef LBM_MPI
+    MPI_Abort(MPI_COMM_WORLD, EXIT_FAILURE);
+#endif
+    return EXIT_FAILURE;
   }
   return EXIT_SUCCESS;
 }
