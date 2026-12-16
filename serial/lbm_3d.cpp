@@ -2,6 +2,8 @@
 // Flow past a generic stationary ogive-nose / cylindrical / boattail body.
 // All quantities are in non-dimensional lattice units.
 
+#include "../common/obj_geometry.hpp"
+#include <optional>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -43,6 +45,7 @@ struct Config {
   double smagorinsky = 0.0; // experimental eddy-viscosity option, off by default
   bool canopy = false;
   double canopy_gap = 4.0, canopy_radius = 1.6;
+  std::string obj;
   std::string out = "output_3d";
 };
 struct Macros { double rho, ux, uy, uz; };
@@ -51,7 +54,7 @@ void usage(const char* name) {
   std::cout << "Usage: " << name << " [--nx N] [--ny N] [--nz N]"
                " [--steps N] [--every N] [--u U] [--re RE]"
                " [--smagorinsky CS] [--canopy 0|1] [--canopy-gap G]"
-               " [--canopy-radius R] [--force-every N] [--progress-every N] [--out DIRECTORY]\n"
+               " [--canopy-radius R] [--force-every N] [--progress-every N] [--obj FILE] [--out DIRECTORY]\n"
                "Canopy defaults to 0; gap and radius are in body radii (defaults 4.0 and 1.6); "
                "force output defaults to every 10 steps.\n"
                "Serial D3Q19 LBM around a GENERIC ogive/cylinder/boattail solid, +Z flow.\n";
@@ -79,6 +82,10 @@ Config parse_args(int argc, char** argv) {
     else if (a=="--u") c.u_in=std::stod(v);
     else if (a=="--re") c.reynolds=std::stod(v);
     else if (a=="--smagorinsky") c.smagorinsky=std::stod(v);
+    else if (a=="--obj") {
+      if (v.empty()) throw std::invalid_argument("OBJ path must not be empty");
+      c.obj=v;
+    }
     else if (a=="--out") c.out=v;
     else throw std::invalid_argument("Unknown option: " + a);
   }
@@ -92,6 +99,7 @@ Config parse_args(int argc, char** argv) {
       !(c.smagorinsky>=0.0 && c.smagorinsky<=0.2))
     throw std::invalid_argument("Require 0<u<0.12, Re>0, 0<=Cs<=0.2");
   if (c.out.empty()) throw std::invalid_argument("Output directory must not be empty");
+  if (!c.obj.empty() && c.canopy) throw std::invalid_argument("--obj cannot be combined with --canopy 1");
   return c;
 }
 inline std::size_t idx(int x,int y,int z,int nx,int ny) {
@@ -169,12 +177,23 @@ class Solver {
       n_(static_cast<std::size_t>(cfg_.nx)*cfg_.ny*cfg_.nz),
       solid_(n_,0), f_(n_*Q,0), plane_size_(static_cast<std::size_t>(cfg_.nx)*cfg_.ny),
       pending_(plane_size_*Q), current_(plane_size_*Q) {
-    radius_=std::min(cfg_.nx,cfg_.ny)/8.5;
+    const auto mesh=cfg_.obj.empty() ? std::optional<lbm_host::ObjGeometry>{}
+        : lbm_host::ObjGeometry::load(cfg_.obj,cfg_.nx,cfg_.ny,cfg_.nz);
+    radius_=mesh ? mesh->radius() : std::min(cfg_.nx,cfg_.ny)/8.5;
     const double diameter=2.0*radius_;
     viscosity_=cfg_.u_in*diameter/cfg_.reynolds;
     tau_=0.5+3.0*viscosity_;
     if (tau_<0.515)
       throw std::invalid_argument("tau too near 0.5 for this educational BGK solver; lower Re");
+
+    if (mesh) {
+      if (!mesh->voxelize(solid_.data(),cfg_.nx,cfg_.ny,cfg_.nz))
+        throw std::runtime_error("No solid cells in OBJ geometry");
+      for (std::size_t i=0;i<n_;++i)
+        for (int q=0;q<Q;++q)
+          f_[i*Q+q]=feq(q,1.0,0.0,0.0,cfg_.u_in);
+      return;
+    }
 
     // The central body is defined by a continuous radial profile around the Z axis:
     //   x = cx + R(z)*cos(phi), y = cy + R(z)*sin(phi).

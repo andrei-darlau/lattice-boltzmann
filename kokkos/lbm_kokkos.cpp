@@ -5,9 +5,11 @@
 // Population storage is direction-major (LayoutLeft, cell index contiguous).
 // Build with Kokkos 4.x or newer, with CUDA enabled for NVIDIA GPUs.
 
+#include "../common/obj_geometry.hpp"
 #include "../common/host_fields.hpp"
 #include "../common/gpu_domain.hpp"
 #include "../common/collision_bgk.hpp"
+#include <optional>
 #include <Kokkos_MathematicalFunctions.hpp>
 #include <algorithm>
 #include <array>
@@ -99,6 +101,7 @@ struct Config {
   double smagorinsky = 0.0; // experimental eddy-viscosity option, off by default
   bool canopy = false;
   double canopy_gap = 4.0, canopy_radius = 1.6;
+  std::string obj;
   std::string out = "output_3d";
 };
 struct Macros { double rho, ux, uy, uz; };
@@ -107,7 +110,7 @@ void usage(const char* name) {
   std::cout << "Usage: " << name << " [--nx N] [--ny N] [--nz N]"
                " [--steps N] [--every N (0 disables snapshots)] [--u U] [--re RE]"
                " [--smagorinsky CS] [--canopy 0|1] [--canopy-gap G]"
-               " [--canopy-radius R] [--force-every N] [--progress-every N] [--out DIRECTORY]\n"
+               " [--canopy-radius R] [--force-every N] [--progress-every N] [--obj FILE] [--out DIRECTORY]\n"
                "Canopy defaults to 0; gap and radius are in body radii (defaults 4.0 and 1.6); "
                "force output defaults to every 10 steps.\n"
                "Kokkos D3Q19 LBM around a GENERIC ogive/cylinder/boattail solid, +Z flow.\n";
@@ -135,6 +138,10 @@ Config parse_args(int argc, char** argv) {
     else if (a=="--u") c.u_in=std::stod(v);
     else if (a=="--re") c.reynolds=std::stod(v);
     else if (a=="--smagorinsky") c.smagorinsky=std::stod(v);
+    else if (a=="--obj") {
+      if (v.empty()) throw std::invalid_argument("OBJ path must not be empty");
+      c.obj=v;
+    }
     else if (a=="--out") c.out=v;
     else throw std::invalid_argument("Unknown option: " + a);
   }
@@ -148,6 +155,7 @@ Config parse_args(int argc, char** argv) {
       !(c.smagorinsky>=0.0 && c.smagorinsky<=0.2))
     throw std::invalid_argument("Require 0<u<0.12, Re>0, 0<=Cs<=0.2");
   if (c.out.empty()) throw std::invalid_argument("Output directory must not be empty");
+  if (!c.obj.empty() && c.canopy) throw std::invalid_argument("--obj cannot be combined with --canopy 1");
   return c;
 }
 KOKKOS_INLINE_FUNCTION std::size_t idx(int x,int y,int z,int nx,int ny) {
@@ -272,11 +280,18 @@ class Solver {
       domain_(cfg_.nx,cfg_.ny,cfg_.nz),
       n_(static_cast<std::size_t>(cfg_.nx)*cfg_.ny*domain_.depth()),
       solid_(n_,0) {
-    configure_physics();
-    configure_body_profile();
-    configure_canopy();
-    configure_rear_plates();
-    voxelize_geometry();
+    const auto mesh=cfg_.obj.empty() ? std::optional<lbm_host::ObjGeometry>{}
+        : lbm_host::ObjGeometry::load(cfg_.obj,cfg_.nx,cfg_.ny,cfg_.nz);
+    configure_physics(mesh ? mesh->radius() : std::min(cfg_.nx,cfg_.ny)/8.5);
+    if (mesh) {
+      const auto count=mesh->voxelize(solid_.data(),cfg_.nx,cfg_.ny,domain_.depth(),domain_.origin());
+      if (!domain_.any_solid(count>0)) throw std::runtime_error("No solid cells in OBJ geometry");
+    } else {
+      configure_body_profile();
+      configure_canopy();
+      configure_rear_plates();
+      voxelize_geometry();
+    }
     solid_device_=Mask(Kokkos::view_alloc(Kokkos::WithoutInitializing,"solid"),n_);
     auto mask_host=Kokkos::create_mirror_view(solid_device_);
     std::copy(solid_.begin(),solid_.end(),mask_host.data());
@@ -348,8 +363,8 @@ class Solver {
   // ======================= SETUP =========================================
 
   // Body radius, viscosity and relaxation time from Re and inlet speed.
-  void configure_physics() {
-    radius_=std::min(cfg_.nx,cfg_.ny)/8.5;
+  void configure_physics(double radius) {
+    radius_=radius;
     const double diameter=2.0*radius_;
     viscosity_=cfg_.u_in*diameter/cfg_.reynolds;
     tau_=0.5+3.0*viscosity_;

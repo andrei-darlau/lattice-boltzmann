@@ -13,6 +13,10 @@ A standalone Kokkos Hello World example is also included.
 | `serial-SIMD/` | Single-threaded solver with four-cell AVX kernels | `lbm_3d` |
 | `openmp/` | OpenMP CPU solver with the same AVX kernels | `lbm_3d_openmp` |
 | `cuda/` | Native CUDA GPU implementation | `lbm_cuda` |
+| `mpi-cuda/` | Native CUDA distributed with MPI | `lbm_mpi_cuda` |
+| `mpi-cuda-3d/` | Native CUDA with MPI and tiled 3D streaming | `lbm_mpi_cuda_3d` |
+| `mpi-kokkos/` | Kokkos CUDA distributed with MPI | `lbm_mpi_kokkos` |
+| `mpi-kokkos-3d/` | Kokkos CUDA with MPI and tiled 3D streaming | `lbm_mpi_kokkos_3d` |
 | `rocm/` | Native HIP/ROCm GPU implementation | `lbm_rocm` |
 | `kokkos/` | Kokkos CUDA or HIP GPU implementation | `lbm_kokkos` |
 | `kokkos-openmp/` | Kokkos CUDA or HIP with OpenMP host work | `lbm_cuda_openmp` |
@@ -120,6 +124,12 @@ cmake --build build-kokkos-openmp-hip --parallel
 The Radeon 780M identifies as gfx1103. For that GPU, the benchmark sets
 `HSA_OVERRIDE_GFX_VERSION=11.0.0` to try the gfx1100 binaries. On physical gfx1100
 hardware, pass `--native-gfx1100` to run with the actual device identifier.
+
+### Multi-GPU MPI
+
+The MPI solvers assign one Z slab to each GPU, exchange halo planes every
+step, and write the global output from rank zero. See the
+[short H100 cluster instructions](benchmarks/mpi-cluster.md).
 
 ### Zen 4 benchmark
 
