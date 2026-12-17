@@ -1,6 +1,6 @@
 // Native ROCm D3Q19 LBM: one work item per lattice cell.
-// Collision in place, pull streaming into a second full-domain buffer,
-// then non-equilibrium extrapolation at the open boundaries.
+// A fused collision/push-streaming kernel writes the next lattice directly,
+// followed by non-equilibrium reconstruction at the open boundaries.
 // Geometry setup and VTK/CSV serialization remain host-side.
 // Population storage is direction-major (LayoutLeft, cell index contiguous).
 
@@ -75,6 +75,28 @@ class DeviceBuffer {
   DeviceBuffer& operator=(const DeviceBuffer&) = delete;
 
   T* data() const { return data_; }
+
+ private:
+  T* data_ = nullptr;
+};
+
+template<class T>
+class PinnedHostBuffer {
+ public:
+  explicit PinnedHostBuffer(std::size_t count) {
+    check_hip(hipHostMalloc(reinterpret_cast<void**>(&data_), count * sizeof(T)),
+              "hipHostMalloc");
+  }
+
+  ~PinnedHostBuffer() {
+    if (data_) (void)hipHostFree(data_);
+  }
+
+  PinnedHostBuffer(const PinnedHostBuffer&) = delete;
+  PinnedHostBuffer& operator=(const PinnedHostBuffer&) = delete;
+
+  T* data() const { return data_; }
+  T& operator[](std::size_t index) const { return data_[index]; }
 
  private:
   T* data_ = nullptr;
@@ -341,69 +363,77 @@ __global__ void initialize(Populations current, Populations next, double inlet_s
     current(i,q) = next(i,q) = equilibrium[q];
 }
 
-__global__ void collide(Populations current, const std::uint8_t* solid, Stencil stencil,
-                        double tau, double cs, StepResult* result) {
-  const Index i = cell_thread();
-  if (i >= current.n || solid[i]) return;
-
-  double populations[Q];
-  #pragma unroll
-  for (int q = 0; q < Q; ++q) populations[q] = current(i,q);
-  Macros state;
-  if (!compute_moments(populations, state)) {
-    atomicExch(&result->invalid, 1);
-    return;
-  }
-  const double local_tau = cs > 0 ? smagorinsky_tau(stencil, populations, state, tau, cs) : tau;
-  if (!isfinite(local_tau) || local_tau <= 0) {
-    atomicExch(&result->invalid, 1);
-    return;
-  }
-  bgk_relax(populations, state.rho, state.ux, state.uy, state.uz, 1.0 / local_tau);
-  #pragma unroll
-  for (int q = 0; q < Q; ++q) current(i,q) = populations[q];
-}
-
 __device__ __forceinline__ int wrap_one(int value, int extent) {
   if (value < 0) return value + extent;
   if (value >= extent) return value - extent;
   return value;
 }
 
-// Pull from the old lattice. Skipping the first and last planes leaves the
-// open boundaries to be reconstructed after every interior cell has streamed.
-__global__ void pull_stream(Populations current, Populations next, const std::uint8_t* solid,
-                            int nx, int ny, int nz, Stencil stencil, StepResult* result) {
-  const Index plane = static_cast<Index>(nx) * ny;
-  const Index i = plane + cell_thread();
-  if (i >= plane * (nz - 1) || solid[i]) return;
+// Fuse local BGK collision with push streaming. Each fluid source cell computes
+// its post-collision populations once, then writes each population to its unique
+// destination. If that destination is solid, the population is reflected into
+// the opposite direction at the source cell (halfway bounce-back).
+//
+// Compared with a separate collide + pull-stream pair, this avoids writing the
+// post-collision lattice to global memory and reading it back in a second pass.
+// Boundary planes are reconstructed by the following kernel, so fluid writes
+// whose destination is on z=0 or z=nz-1 are intentionally omitted.
+__global__ void collide_stream_push(Populations current, Populations next,
+                                    const std::uint8_t* solid,
+                                    int nx, int ny, int nz, Stencil stencil,
+                                    double tau, double cs, StepResult* result) {
+  const Index i = cell_thread();
+  if (i >= current.n || solid[i]) return;
+
+  double populations[Q];
+  #pragma unroll
+  for (int q = 0; q < Q; ++q) populations[q] = current(i,q);
+
+  Macros state;
+  if (!compute_moments(populations, state)) {
+    atomicExch(&result->invalid, 1);
+    return;
+  }
+  const double local_tau = cs > 0
+      ? smagorinsky_tau(stencil, populations, state, tau, cs)
+      : tau;
+  if (!isfinite(local_tau) || local_tau <= 0) {
+    atomicExch(&result->invalid, 1);
+    return;
+  }
+  bgk_relax(populations, state.rho, state.ux, state.uy, state.uz,
+            1.0 / local_tau);
 
   int x, y, z;
   coordinates(i, nx, ny, x, y, z);
-  double fx = 0, fy = 0, fz = 0;
+
   #pragma unroll
   for (int q = 0; q < Q; ++q) {
-    const int sx = wrap_one(x - stencil.cx[q], nx);
-    const int sy = wrap_one(y - stencil.cy[q], ny);
-    const Index source = idx(sx, sy, z - stencil.cz[q], nx, ny);
-    if (solid[source]) {
-      const int reflected_direction = stencil.opposite[q];
-      const double reflected = current(i,reflected_direction);
-      next(i,q) = reflected;
-      fx += 2 * reflected * stencil.cx[reflected_direction];
-      fy += 2 * reflected * stencil.cy[reflected_direction];
-      fz += 2 * reflected * stencil.cz[reflected_direction];
-    } else {
-      next(i,q) = current(source,q);
+    const int dx = wrap_one(x + stencil.cx[q], nx);
+    const int dy = wrap_one(y + stencil.cy[q], ny);
+    const int dz = z + stencil.cz[q];
+    if (dz < 0 || dz >= nz) continue;
+
+    const Index destination = idx(dx, dy, dz, nx, ny);
+    if (solid[destination]) {
+      // The old pull-stream path only updates interior target cells.
+      if (z > 0 && z < nz - 1) {
+        const int reflected = stencil.opposite[q];
+        next(i, reflected) = populations[q];
+        if (stencil.cx[q] != 0)
+          atomicAdd(&result->fx, 2.0 * populations[q] * stencil.cx[q]);
+        if (stencil.cy[q] != 0)
+          atomicAdd(&result->fy, 2.0 * populations[q] * stencil.cy[q]);
+        if (stencil.cz[q] != 0)
+          atomicAdd(&result->fz, 2.0 * populations[q] * stencil.cz[q]);
+      }
+    } else if (dz > 0 && dz < nz - 1) {
+      // Each (destination cell, direction) pair has exactly one source writer.
+      next(destination, q) = populations[q];
     }
   }
-  if (fx != 0) atomicAdd(&result->fx, fx);
-  if (fy != 0) atomicAdd(&result->fy, fy);
-  if (fz != 0) atomicAdd(&result->fz, fz);
 }
 
-// Keep the adjacent plane's non-equilibrium component. The inlet imposes
-// velocity and the outlet imposes density.
 __global__ void reconstruct_boundaries(Populations next, Index plane, int nz, double inlet_speed,
                                         StepResult* result) {
   const Index j = cell_thread();
@@ -476,7 +506,8 @@ class Solver {
   explicit Solver(Config c) : cfg_(std::move(c)),
       n_(cell_count(cfg_.nx, cfg_.ny, cfg_.nz)),
       solid_(n_, 0), solid_device_(n_), current_storage_(n_ * Q), next_storage_(n_ * Q),
-      result_(1), current_{current_storage_.data(), static_cast<Index>(n_)},
+      result_(1), host_step_results_(static_cast<std::size_t>(cfg_.steps)),
+      current_{current_storage_.data(), static_cast<Index>(n_)},
       next_{next_storage_.data(), static_cast<Index>(n_)} {
     const auto mesh=cfg_.obj.empty() ? std::optional<lbm_host::ObjGeometry>{}
         : lbm_host::ObjGeometry::load(cfg_.obj,cfg_.nx,cfg_.ny,cfg_.nz);
@@ -505,15 +536,40 @@ class Solver {
     write_vtk(0);
     using Clock=std::chrono::steady_clock;
     Clock::duration solver_time{};
+    int completed_in_batch = 0;
+    auto batch_start = Clock::now();
     for (int completed=0;completed<cfg_.steps;++completed) {
       const int t=completed+1;
-      const auto start=Clock::now();
-      time_step();
-      solver_time+=Clock::now()-start;
-      accumulate_mean_cd(t);
-      if (t%cfg_.force_every==0 || t==cfg_.steps) write_force_row(forces,t);
-      if (cfg_.progress_every>0 && t%cfg_.progress_every==0)
-        std::cout << "Done " << t << " steps" << std::endl;
+      time_step(completed);
+
+      // Force/status data is copied asynchronously into pinned host memory.
+      // Synchronize at the force-output cadence (or before a snapshot), rather
+      // than blocking the GPU after every single time step.
+      const bool flush_batch = (t % cfg_.force_every == 0) ||
+                               (t % cfg_.every == 0) ||
+                               (t == cfg_.steps);
+      if (flush_batch) {
+        check_hip(hipStreamSynchronize(nullptr), "complete time-step batch");
+        solver_time += Clock::now() - batch_start;
+
+        for (int step=completed_in_batch+1; step<=t; ++step) {
+          const StepResult& totals = host_step_results_[static_cast<std::size_t>(step-1)];
+          if (totals.invalid)
+            throw std::runtime_error("Invalid flow state during time step " +
+                                     std::to_string(step));
+          fx_ = totals.fx;
+          fy_ = totals.fy;
+          fz_ = totals.fz;
+          accumulate_mean_cd(step);
+          if (step % cfg_.force_every == 0 || step == cfg_.steps)
+            write_force_row(forces, step);
+          if (cfg_.progress_every > 0 && step % cfg_.progress_every == 0)
+            std::cout << "Done " << step << " steps" << std::endl;
+        }
+        completed_in_batch = t;
+        batch_start = Clock::now();
+      }
+
       if (t%cfg_.every==0 || t==cfg_.steps) {
         write_vtk(t);
       }
@@ -532,6 +588,7 @@ class Solver {
   DeviceBuffer<std::uint8_t> solid_device_;
   DeviceBuffer<double> current_storage_, next_storage_;
   DeviceBuffer<StepResult> result_;
+  PinnedHostBuffer<StepResult> host_step_results_;
   Populations current_, next_;
   double radius_=0, viscosity_=0, tau_=0;
   double xc_=0, yc_=0;
@@ -617,29 +674,24 @@ class Solver {
     check_hip(hipDeviceSynchronize(), "initialize populations");
   }
 
-  void time_step() {
+  void time_step(int result_index) {
     auto* result = result_.data();
     const auto* solid = solid_device_.data();
     const Index plane = static_cast<Index>(cfg_.nx) * cfg_.ny;
     const dim3 block(threads_per_block);
     check_hip(hipMemsetAsync(result, 0, sizeof(StepResult), nullptr), "reset step result");
 
-    hipLaunchKernelGGL(collide, grid_for(n_), block, 0, nullptr,
-                       current_, solid, lattice, tau_, cfg_.smagorinsky, result);
-    check_hip(hipGetLastError(), "launch collision");
-    hipLaunchKernelGGL(pull_stream, grid_for(plane * (cfg_.nz - 2)), block, 0, nullptr,
-                       current_, next_, solid, cfg_.nx, cfg_.ny, cfg_.nz, lattice, result);
-    check_hip(hipGetLastError(), "launch pull streaming");
+    hipLaunchKernelGGL(collide_stream_push, grid_for(n_), block, 0, nullptr,
+                       current_, next_, solid, cfg_.nx, cfg_.ny, cfg_.nz,
+                       lattice, tau_, cfg_.smagorinsky, result);
+    check_hip(hipGetLastError(), "launch fused collision/streaming");
     hipLaunchKernelGGL(reconstruct_boundaries, grid_for(2 * plane), block, 0, nullptr,
                        next_, plane, cfg_.nz, cfg_.u_in, result);
     check_hip(hipGetLastError(), "launch open boundary reconstruction");
 
-    StepResult totals;
-    check_hip(hipMemcpy(&totals, result, sizeof(totals), hipMemcpyDeviceToHost), "read step result");
-    if (totals.invalid) throw std::runtime_error("Invalid flow state during time step");
-    fx_ = totals.fx;
-    fy_ = totals.fy;
-    fz_ = totals.fz;
+    check_hip(hipMemcpyAsync(host_step_results_.data() + result_index, result,
+                             sizeof(StepResult), hipMemcpyDeviceToHost, nullptr),
+              "queue step-result download");
     std::swap(current_, next_);
   }
 

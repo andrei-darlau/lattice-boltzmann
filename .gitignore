@@ -1,28 +1,18 @@
-CMakeLists.txt.user
-CMakeCache.txt
-CMakeFiles
-CMakeScripts
-Testing
-Makefile
-cmake_install.cmake
-install_manifest.txt
-compile_commands.json
-CTestTestfile.cmake
-_deps
-CMakeUserPresets.json
-build/
-scipts/
-build-cuda/
-build-openmp
-
-.clangd
-# CLion
-#  JetBrains specific template is maintained in a separate JetBrains.gitignore that can
-#  be found at https://github.com/github/gitignore/blob/main/Global/JetBrains.gitignore
-#  and can be added to the global gitignore or merged into this file.  For a more nuclear
-#  option (not recommended) you can uncomment the following to ignore the entire idea folder.
-#cmake-build-*
-
-# Local Python caches and the default simulation output
+# Python-generated files
 __pycache__/
-/output_3d/
+*.py[cod]
+
+# CMake and local build outputs
+/build/
+/build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+CTestTestfile.cmake
+Testing/
+
+# Benchmark result files
+simd-results.csv
+openmp-simd.csv
+cuda-simd.csv
+rocm-simd.csv
